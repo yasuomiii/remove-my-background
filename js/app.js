@@ -4,7 +4,8 @@
 const $ = (s, r = document) => r.querySelector(s);
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 
-const SIZE = 1024; // Eingabegröße der KI
+// Eingabegröße der KI (je nach Modell, kommt vom Worker).
+const inputSize = () => engine.size || 1024;
 const IS_MOBILE = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) ||
   (navigator.maxTouchPoints > 1 && /Mac/.test(navigator.platform));
 const MAX_PIXELS = IS_MOBILE ? 12e6 : 24e6;
@@ -13,7 +14,6 @@ const PREVIEW_SIDE = 2048;
 const MAX_FILE_BYTES = 80 * 1024 * 1024;
 const MAX_ITEMS = 12;
 const MEAN = [0.485, 0.456, 0.406];
-const STD = [1, 1, 1]; // IS-Net: nur Mittelwert abziehen
 
 // ---------- Elemente ----------
 const app = $('#app');
@@ -126,7 +126,7 @@ function onWorkerMessage(ev) {
     updateStatus();
   } else if (m.type === 'ready') {
     engineState = 'ready';
-    engine.backend = m.backend; engine.precision = m.precision; engine.stage = 'ready';
+    engine.backend = m.backend; engine.precision = m.precision; engine.size = m.size; engine.std = m.std; engine.stage = 'ready';
     updateStatus(true);
     const w = waiters; waiters = [];
     w.forEach((x) => x.resolve());
@@ -149,6 +149,13 @@ function onWorkerMessage(ev) {
       worker = null;
       engineState = 'idle';
       engine.forced = 'wasm';
+      startEngine();
+    } else if (m.fatal && (m.code === 'init' || m.code === 'oom') && engine.forced !== 'small') {
+      console.warn('Full model failed to start, switching to the small model:', m.message);
+      try { if (worker) worker.terminate(); } catch (_) { /* egal */ }
+      worker = null;
+      engineState = 'idle';
+      engine.forced = 'small';
       startEngine();
     } else if (m.fatal) {
       failEngine({ code: m.code, message: m.message });
@@ -386,6 +393,8 @@ async function pump() {
 }
 
 function buildInput(item) {
+  const SIZE = inputSize();
+  const sd = engine.std || 1;
   const c = document.createElement('canvas');
   c.width = SIZE; c.height = SIZE;
   const ctx = c.getContext('2d', { willReadFrequently: true });
@@ -399,9 +408,9 @@ function buildInput(item) {
   const out = new Float32Array(3 * N);
   for (let i = 0; i < N; i++) {
     const j = i * 4;
-    out[i] = (d[j] / 255 - MEAN[0]) / STD[0];
-    out[N + i] = (d[j + 1] / 255 - MEAN[1]) / STD[1];
-    out[2 * N + i] = (d[j + 2] / 255 - MEAN[2]) / STD[2];
+    out[i] = (d[j] / 255 - MEAN[0]) / sd;
+    out[N + i] = (d[j + 1] / 255 - MEAN[1]) / sd;
+    out[2 * N + i] = (d[j + 2] / 255 - MEAN[2]) / sd;
   }
   return out;
 }
@@ -464,7 +473,8 @@ async function processItem(item) {
     }
   } catch (e) {
     if (item.removed) return;
-    if (e && !ENGINE_CODES.has(e.code) && e.code !== 'oom' && engine.backend === 'webgpu' && engine.forced !== 'wasm') {
+    const nextMode = e && !ENGINE_CODES.has(e.code) ? (engine.backend === 'webgpu' && engine.forced !== 'wasm' ? 'wasm' : (engine.forced !== 'small' ? 'small' : null)) : null;
+    if (nextMode) {
       console.warn('WebGPU run failed, retrying in compatibility mode:', e);
       // Die Grafikbeschleunigung hängt: automatisch in den Kompatibilitätsmodus wechseln und das Bild noch einmal rechnen.
       pendingRuns.forEach((p) => clearTimeout(p.timer));
@@ -472,13 +482,13 @@ async function processItem(item) {
       try { if (worker) worker.terminate(); } catch (_) { /* egal */ }
       worker = null;
       engineState = 'idle';
-      engine.forced = 'wasm';
+      engine.forced = nextMode;
       engine.backend = null;
       item.status = 'queued';
       item.phase = 'prepare';
       item.wasModelLoad = false;
       item.prog = { target: 0, shown: 0 };
-      toast('Graphics acceleration did not respond. Switching to compatibility mode.', 6500);
+      toast(nextMode === 'wasm' ? 'Graphics acceleration failed. Switching to compatibility mode.' : 'The full AI model does not run here. Switching to the small model (rougher edges).', 6500);
       updateStatus();
       return;
     }

@@ -9,6 +9,16 @@ const MODELS = {
     url: 'https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-general-use.onnx',
     localParts: [0, 1, 2, 3].map((i) => new URL('../models/isnet-general-use.onnx.part0' + i, import.meta.url).href),
     approx: 178.6e6,
+    size: 1024,
+    std: 1,
+  },
+  // Kleines Notfall-Modell (U²-Netp, Apache-2.0): läuft auch auf schwachen Geräten, aber mit gröberen Kanten.
+  small: {
+    url: 'https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx',
+    localParts: [new URL('../models/u2netp.onnx', import.meta.url).href],
+    approx: 4.6e6,
+    size: 320,
+    std: 0.229,
   },
 };
 
@@ -204,6 +214,7 @@ async function detectPlans(force) {
     }
   } catch (_) { /* kein WebGPU */ }
   const plans = [];
+  if (force === 'small') return [{ ep: 'wasm', key: 'small' }];
   if (gpu && force !== 'wasm') plans.push({ ep: 'webgpu', key: 'fp32' });
   plans.push({ ep: 'wasm', key: 'fp32' });
   return plans;
@@ -226,13 +237,16 @@ async function createSession(plan) {
   const s = await ort.InferenceSession.create(new Uint8Array(buf), {
     executionProviders: [plan.ep],
     graphOptimizationLevel: 'all',
+    enableCpuMemArena: false,
+    enableMemPattern: false,
   });
   readMeta(s);
   return s;
 }
 
 async function runRaw(input) {
-  const dims = [1, 3, SIZE, SIZE];
+  const side = Math.round(Math.sqrt(input.length / 3));
+  const dims = [1, 3, side, side];
   const tryTypes = inType === 'float16' ? ['float16'] : inType === 'float32' ? ['float32'] : ['float32', 'float16'];
   let lastErr;
   for (const t of tryTypes) {
@@ -273,14 +287,14 @@ async function init(force) {
         if (gpuErrors > 0) throw new AppError('init', 'GPU-Fehler: ' + String(gpuMsg || '').slice(0, 120));
       }
       backend = plan.ep;
-      post({ type: 'ready', backend: plan.ep, precision: plan.key });
+      post({ type: 'ready', backend: plan.ep, precision: plan.key, size: MODELS[plan.key].size, std: MODELS[plan.key].std });
       return;
     } catch (e) {
       lastErr = e;
       try { if (session && session.release) session.release().catch(() => {}); } catch (_) { /* egal */ }
       session = null;
       if (e instanceof AppError && e.code === 'download') throw e; // Netzwerkproblem: nicht weiter probieren
-      if (plan.ep === 'webgpu' && force !== 'wasm') {
+      if (plan.ep === 'webgpu' && force !== 'wasm' && force !== 'small') {
         // GPU hat versagt: der Speicher dieses Workers ist belegt. Die Seite startet einen frischen Worker im Kompatibilitätsmodus.
         const er = new AppError('init', 'GPU: ' + String((e && e.message) || e).slice(0, 120));
         er.retryWasm = true;
@@ -327,6 +341,7 @@ async function infer(input) {
 
 function classify(e) {
   if (e instanceof AppError) return { code: e.code, message: e.message };
+  if (typeof e === 'number') return { code: 'oom', message: 'Out of memory in the AI engine (' + e + ')' };
   const msg = String((e && e.message) || e);
   if (/memory|alloc|out of|OOM|RangeError/i.test(msg)) return { code: 'oom', message: msg };
   return { code: 'infer', message: msg };
