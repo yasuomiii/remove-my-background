@@ -8,7 +8,7 @@
   <meta name="theme-color" content="#f5f5f7" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="css/style.css?v=10">
+  <link rel="stylesheet" href="css/style.css?v=11">
 </head>
 <body>
   <div class="aurora" aria-hidden="true"><i></i><i></i><i></i></div>
@@ -112,6 +112,7 @@
           <div class="seg" role="radiogroup" aria-label="Tool">
             <button type="button" role="radio" aria-checked="true" class="on" data-tool="erase">Erase</button>
             <button type="button" role="radio" aria-checked="false" data-tool="restore">Restore</button>
+            <button type="button" role="radio" aria-checked="false" data-tool="move" title="Move the image (or hold Space, or use two fingers)">Move</button>
           </div>
           <label class="size">
             <span>Size</span>
@@ -122,6 +123,11 @@
             <span>Magic brush</span>
             <select id="smartTol" aria-label="Magic brush strength"><option value="low">Precise</option><option value="normal" selected>Normal</option><option value="high">Wide</option></select>
           </label>
+          <div class="zoomctl" role="group" aria-label="Zoom">
+            <button class="btn" id="zoomOut" type="button" aria-label="Zoom out">−</button>
+            <button class="btn" id="zoomReset" type="button" title="Back to full view">100%</button>
+            <button class="btn" id="zoomIn" type="button" aria-label="Zoom in">+</button>
+          </div>
           <div class="actions">
             <button class="btn" id="btnUndo" type="button" disabled>Undo</button>
             <button class="btn primary" id="btnDone" type="button">Done</button>
@@ -144,6 +150,6 @@
   <input type="file" id="file" accept="image/*" multiple hidden>
 
   <noscript><p class="noscript">This page needs JavaScript to run the AI in your browser.</p></noscript>
-  <script type="module" src="js/app.js?v=10"></script>
+  <script type="module" src="js/app.js?v=11"></script>
 </body>
 </html>

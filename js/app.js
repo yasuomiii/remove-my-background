@@ -102,7 +102,7 @@ function startEngine() {
   Object.assign(engine, { loaded: 0, total: 0, cached: false, stage: '', err: null });
   updateStatus();
   try {
-    worker = new Worker(new URL('./worker.js?v=10', import.meta.url), { type: 'module' });
+    worker = new Worker(new URL('./worker.js?v=11', import.meta.url), { type: 'module' });
   } catch (e) {
     failEngine({ code: 'worker', message: String(e) });
     return;
@@ -805,6 +805,40 @@ let tool = 'erase';
 let brushCss = 40;
 let stroking = false;
 
+
+// ---- Zoom & Verschieben beim Nachbessern ----
+let zoom = 1, panX = 0, panY = 0;
+const stageWrap = stage.parentElement;
+function clampPan() {
+  const W = stage.offsetWidth, H = stage.offsetHeight;
+  panX = clamp(panX, W * (1 - zoom), 0);
+  panY = clamp(panY, H * (1 - zoom), 0);
+}
+function applyZoom() {
+  clampPan();
+  const z = zoom > 1.001;
+  stage.classList.toggle('zoomed', z);
+  if (z) stage.classList.add('no-anim');
+  stageWrap.classList.toggle('zoomed', z);
+  stage.style.translate = z ? panX + 'px ' + panY + 'px' : '';
+  stage.style.scale = z ? String(zoom) : '';
+  stage.style.setProperty('--z', String(zoom));
+  $('#zoomReset').textContent = Math.round(zoom * 100) + '%';
+  sizeCursor();
+}
+function resetZoom() { zoom = 1; panX = 0; panY = 0; applyZoom(); }
+function zoomAt(cx, cy, nz) {
+  nz = clamp(nz, 1, 16);
+  const r = stage.getBoundingClientRect();
+  const Lx = r.left - panX, Ly = r.top - panY; // Position ohne Verschiebung
+  const ux = (cx - Lx - panX) / zoom, uy = (cy - Ly - panY) / zoom;
+  zoom = nz;
+  panX = cx - Lx - zoom * ux;
+  panY = cy - Ly - zoom * uy;
+  applyZoom();
+}
+function panBy(dx, dy) { panX += dx; panY += dy; applyZoom(); }
+
 function updateUndo() { $('#btnUndo').disabled = !(current && current.strokes.length); }
 
 function enterEdit() {
@@ -815,6 +849,7 @@ function enterEdit() {
   hint.classList.remove('show');
   cGhost.getContext('2d').drawImage(current.preview, 0, 0);
   stage.classList.add('editing');
+  stage.classList.toggle('move', tool === 'move');
   $('#toolbar').hidden = true;
   $('#toolbarEdit').hidden = false;
   $('#btnHome').parentElement.hidden = true;
@@ -824,18 +859,20 @@ function enterEdit() {
 function exitEdit() {
   editing = false;
   stroking = false;
-  stage.classList.remove('editing', 'hover');
+  resetZoom();
+  stage.classList.remove('editing', 'hover', 'move', 'panning');
   $('#toolbar').hidden = false;
   $('#toolbarEdit').hidden = true;
   $('#btnHome').parentElement.hidden = false;
 }
 function sizeCursor() {
-  brushCursor.style.width = brushCursor.style.height = brushCss + 'px';
+  brushCursor.style.width = brushCursor.style.height = (brushCss / zoom) + 'px';
   brushCursor.classList.toggle('restore', tool === 'restore');
 }
 function moveCursor(e) {
   const r = stage.getBoundingClientRect();
-  brushCursor.style.transform = 'translate3d(' + (e.clientX - r.left - brushCss / 2) + 'px,' + (e.clientY - r.top - brushCss / 2) + 'px,0)';
+  const half = brushCss / zoom / 2;
+  brushCursor.style.transform = 'translate3d(' + ((e.clientX - r.left) / zoom - half) + 'px,' + ((e.clientY - r.top) / zoom - half) + 'px,0)';
 }
 function paintSeg(ctx, s, a, b) {
   ctx.save();
@@ -979,10 +1016,38 @@ function undo() {
   updateUndo();
 }
 
+const ptrs = new Map();
+let panning = null; // { id, x, y }
+let gesture = null; // { d, cx, cy }
+let spaceDown = false;
+function gestureState() {
+  const [a, b] = Array.from(ptrs.values());
+  return { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2 };
+}
+stage.addEventListener('contextmenu', (e) => { if (editing) e.preventDefault(); });
 stage.addEventListener('pointerdown', (e) => {
   if (!current || current.status !== 'done') return;
+  if (editing) {
+    e.preventDefault();
+    ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (e.pointerType === 'touch' && ptrs.size >= 2) {
+      if (stroking) { stroking = false; undo(); }
+      panning = null;
+      gesture = gestureState();
+      return;
+    }
+    const wantsPan = e.button === 1 || e.button === 2 || tool === 'move' || spaceDown;
+    if (wantsPan) {
+      panning = { id: e.pointerId, x: e.clientX, y: e.clientY };
+      stage.classList.add('panning');
+      stage.setPointerCapture(e.pointerId);
+      return;
+    }
+    if (e.button !== undefined && e.button > 0) return;
+    moveCursor(e); stage.classList.add('hover'); startStroke(e);
+    return;
+  }
   if (e.button !== undefined && e.button > 0) return;
-  if (editing) { e.preventDefault(); moveCursor(e); stage.classList.add('hover'); startStroke(e); return; }
   dragging = true;
   cancelSweep();
   hint.classList.remove('show');
@@ -991,6 +1056,19 @@ stage.addEventListener('pointerdown', (e) => {
 });
 stage.addEventListener('pointermove', (e) => {
   if (editing) {
+    if (ptrs.has(e.pointerId)) ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (gesture && ptrs.size >= 2) {
+      const g = gestureState();
+      panBy(g.cx - gesture.cx, g.cy - gesture.cy);
+      zoomAt(g.cx, g.cy, zoom * (g.d / gesture.d));
+      gesture = g;
+      return;
+    }
+    if (panning && panning.id === e.pointerId) {
+      panBy(e.clientX - panning.x, e.clientY - panning.y);
+      panning.x = e.clientX; panning.y = e.clientY;
+      return;
+    }
     moveCursor(e);
     if (e.pointerType !== 'touch') stage.classList.add('hover');
     if (stroking) moveStroke(e);
@@ -998,11 +1076,36 @@ stage.addEventListener('pointermove', (e) => {
   }
   if (dragging) setP(pFromEvent(e));
 });
-const endPointer = () => { dragging = false; stroking = false; };
+const endPointer = (e) => {
+  if (e && e.pointerId != null) {
+    ptrs.delete(e.pointerId);
+    if (panning && panning.id === e.pointerId) { panning = null; stage.classList.remove('panning'); }
+    if (ptrs.size < 2) gesture = null;
+  }
+  dragging = false; stroking = false;
+};
 stage.addEventListener('pointerup', endPointer);
 stage.addEventListener('pointercancel', endPointer);
 stage.addEventListener('pointerleave', () => stage.classList.remove('hover'));
-stage.addEventListener('pointerenter', () => { if (editing) stage.classList.add('hover'); });
+stage.addEventListener('pointerenter', () => { if (editing && tool !== 'move') stage.classList.add('hover'); });
+stage.addEventListener('wheel', (e) => {
+  if (!editing) return;
+  e.preventDefault();
+  zoomAt(e.clientX, e.clientY, zoom * Math.exp(-e.deltaY * (e.deltaMode === 1 ? 0.05 : 0.0015)));
+}, { passive: false });
+window.addEventListener('keydown', (e) => {
+  if (!editing) return;
+  const t = e.target && e.target.tagName;
+  if (e.code === 'Space' && !/INPUT|SELECT|BUTTON|TEXTAREA/.test(t || '')) {
+    e.preventDefault(); spaceDown = true; stage.classList.add('move');
+  } else if (e.key === '+' || e.key === '=') { const r = stage.getBoundingClientRect(); zoomAt(r.left + r.width / 2, r.top + r.height / 2, zoom * 1.4); }
+  else if (e.key === '-') { const r = stage.getBoundingClientRect(); zoomAt(r.left + r.width / 2, r.top + r.height / 2, zoom / 1.4); }
+  else if (e.key === '0') resetZoom();
+});
+window.addEventListener('keyup', (e) => {
+  if (e.code === 'Space' && spaceDown) { spaceDown = false; if (tool !== 'move') stage.classList.remove('move'); }
+});
+window.addEventListener('resize', () => { if (editing) applyZoom(); });
 
 handle.addEventListener('keydown', (e) => {
   const step = e.shiftKey ? 10 : 3;
@@ -1069,11 +1172,16 @@ $('#btnEdit').addEventListener('click', enterEdit);
 $('#btnHome').addEventListener('click', () => { if (editing) { exitEdit(); compose(); } setView('idle'); });
 $('#btnDone').addEventListener('click', () => { exitEdit(); compose(); });
 $('#btnUndo').addEventListener('click', undo);
+const zoomCenter = (f) => { const r = stage.getBoundingClientRect(); zoomAt(r.left + r.width / 2, r.top + r.height / 2, zoom * f); };
+$('#zoomIn').addEventListener('click', () => zoomCenter(1.5));
+$('#zoomOut').addEventListener('click', () => zoomCenter(1 / 1.5));
+$('#zoomReset').addEventListener('click', resetZoom);
 $('#smart').addEventListener('change', (e) => { smart = e.target.checked; $('#smartTol').disabled = !smart; });
 $('#smartTol').addEventListener('change', (e) => { smartTol = e.target.value; });
 $('#brushSize').addEventListener('input', (e) => { brushCss = Number(e.target.value); sizeCursor(); });
 document.querySelectorAll('.seg button').forEach((b) => b.addEventListener('click', () => {
   tool = b.dataset.tool;
+  stage.classList.toggle('move', tool === 'move' || spaceDown);
   document.querySelectorAll('.seg button').forEach((x) => { const on = x === b; x.classList.toggle('on', on); x.setAttribute('aria-checked', on ? 'true' : 'false'); });
   sizeCursor();
 }));
