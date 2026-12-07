@@ -8,7 +8,7 @@
   <meta name="theme-color" content="#f5f5f7" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="css/style.css?v=13">
+  <link rel="stylesheet" href="css/style.css?v=15">
 </head>
 <body>
   <div class="aurora" aria-hidden="true"><i></i><i></i><i></i></div>
@@ -122,7 +122,7 @@
           <div class="magic" title="Mark an area. When you let go, only the connected parts with a similar color are changed, so you cannot accidentally paint over other parts">
             <label class="smartopt">
               <input type="checkbox" id="smart" checked>
-              <span>Magic brush</span>
+              <span>Magic<span class="lbl-long"> brush</span></span>
             </label>
             <select id="smartTol" aria-label="Magic brush strength"><option value="low">Precise</option><option value="normal" selected>Normal</option><option value="high">Wide</option></select>
           </div>
@@ -153,6 +153,6 @@
   <input type="file" id="file" accept="image/*" multiple hidden>
 
   <noscript><p class="noscript">This page needs JavaScript to run the AI in your browser.</p></noscript>
-  <script type="module" src="js/app.js?v=13"></script>
+  <script type="module" src="js/app.js?v=15"></script>
 </body>
 </html>

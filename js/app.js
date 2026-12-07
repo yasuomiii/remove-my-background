@@ -102,7 +102,7 @@ function startEngine() {
   Object.assign(engine, { loaded: 0, total: 0, cached: false, stage: '', err: null });
   updateStatus();
   try {
-    worker = new Worker(new URL('./worker.js?v=13', import.meta.url), { type: 'module' });
+    worker = new Worker(new URL('./worker.js?v=15', import.meta.url), { type: 'module' });
   } catch (e) {
     failEngine({ code: 'worker', message: String(e) });
     return;
@@ -849,6 +849,7 @@ function enterEdit() {
   hint.classList.remove('show');
   cGhost.getContext('2d').drawImage(current.preview, 0, 0);
   stage.classList.add('editing');
+  document.body.classList.add('is-editing');
   $('#toolbar').hidden = true;
   $('#toolbarEdit').hidden = false;
   $('#btnHome').parentElement.hidden = true;
@@ -859,6 +860,7 @@ function exitEdit() {
   editing = false;
   cancelPending();
   resetZoom();
+  document.body.classList.remove('is-editing');
   stage.classList.remove('editing', 'hover', 'move', 'panning');
   $('#toolbar').hidden = false;
   $('#toolbarEdit').hidden = true;

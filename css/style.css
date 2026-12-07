@@ -377,3 +377,22 @@ h1 {
 .zoompill button:hover { background: color-mix(in srgb, var(--muted) 18%, transparent); }
 .zoompill #zoomReset { min-width: 56px; color: var(--muted); }
 .toolbar.edit .actions { flex-wrap: nowrap; }
+
+/* Handy: Bearbeiten-Ansicht – großes Bild, kleine kompakte Leiste */
+@media (max-width: 680px) {
+  .is-editing { --maxh: min(74vh, 760px); }
+  .is-editing .foot { display: none; }
+  .toolbar.edit { display: grid; grid-template-columns: 1fr auto; grid-template-areas: "seg actions" "size magic"; align-items: center; gap: 8px 10px; padding: 8px 10px; border-radius: 20px; }
+  .toolbar.edit .seg { grid-area: seg; padding: 2px; display: flex; }
+  .toolbar.edit .seg button { flex: 1; min-height: 32px; padding: 5px 10px; font-size: 13px; }
+  .toolbar.edit .actions { grid-area: actions; width: auto; gap: 6px; flex-wrap: nowrap; }
+  .toolbar.edit .actions .btn { flex: 0 0 auto; min-height: 36px; padding: 6px 14px; font-size: 14px; }
+  .toolbar.edit .size { grid-area: size; max-width: none; gap: 8px; min-width: 0; }
+  .toolbar.edit .size input { flex: 1; width: auto; min-width: 40px; }
+  .toolbar.edit .magic { grid-area: magic; padding: 3px 4px 3px 10px; gap: 6px; }
+  .toolbar.edit .magic select { font-size: 12px; padding: 5px 6px; }
+  .toolbar.edit .smartopt { font-size: 13px; gap: 6px; }
+  .toolbar.edit .smartopt input[type="checkbox"] { width: 20px; height: 20px; border-radius: 7px; }
+  .toolbar.edit .zoompill { display: none; }
+  .lbl-long { display: none; }
+}
