@@ -17,6 +17,8 @@ let outName = null;
 let inType = null; // 'float32' | 'float16' | null (unbekannt)
 let backend = null;
 let initPromise = null;
+let gpuErrors = 0;
+let gpuMsg = '';
 
 const post = (msg, transfer) => self.postMessage(msg, transfer || []);
 
@@ -258,10 +260,18 @@ async function init(force) {
     try {
       session = await createSession(plan);
       if (plan.ep === 'webgpu') {
+        // GPU-Fehler (z. B. zu viele Speicherpuffer) werden vom Browser nur gemeldet, nicht geworfen. Hier mitzählen.
+        gpuErrors = 0;
+        try {
+          const dev = ort.env.webgpu.device;
+          if (dev && dev.addEventListener) dev.addEventListener('uncapturederror', (ev) => { gpuErrors++; if (!gpuMsg) gpuMsg = ev.error && ev.error.message; });
+        } catch (_) { /* egal */ }
         // Aufwärmen: prüft, ob das Modell auf der Grafikkarte wirklich läuft, und baut die Shader vor.
         const t = await withTimeout(runRaw(new Float32Array(3 * SIZE * SIZE)), 150000, 'init', 'Die Grafikkarte antwortet nicht.');
         await withTimeout(t.getData(), 30000, 'init', 'Die Grafikkarte liefert keine Ergebnisse.');
         if (t.dispose) t.dispose();
+        await new Promise((r) => setTimeout(r, 300));
+        if (gpuErrors > 0) throw new AppError('init', 'GPU-Fehler: ' + String(gpuMsg || '').slice(0, 120));
       }
       backend = plan.ep;
       post({ type: 'ready', backend: plan.ep, precision: plan.key });
