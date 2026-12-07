@@ -358,3 +358,9 @@ h1 {
 .stage.editing.move .brush-cursor { display: none; }
 .zoomctl { display: inline-flex; gap: 6px; }
 .zoomctl .btn { min-width: 44px; padding-left: 12px; padding-right: 12px; font-variant-numeric: tabular-nums; }
+
+.c-mark { z-index: 3; pointer-events: none; opacity: .5; }
+.calc-badge { position: absolute; left: 50%; top: 14px; transform: translateX(-50%) scale(calc(1 / var(--z, 1))); transform-origin: top center; z-index: 6; display: inline-flex; align-items: center; gap: 8px; padding: 8px 14px; border-radius: 999px; background: rgba(20,20,24,.78); color: #fff; font-size: 13px; font-weight: 600; backdrop-filter: blur(8px); }
+.calc-badge[hidden] { display: none; }
+.calc-badge .spin { width: 14px; height: 14px; border-radius: 50%; border: 2px solid rgba(255,255,255,.35); border-top-color: #fff; animation: calcspin .7s linear infinite; }
+@keyframes calcspin { to { transform: rotate(360deg); } }

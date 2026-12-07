@@ -102,7 +102,7 @@ function startEngine() {
   Object.assign(engine, { loaded: 0, total: 0, cached: false, stage: '', err: null });
   updateStatus();
   try {
-    worker = new Worker(new URL('./worker.js?v=11', import.meta.url), { type: 'module' });
+    worker = new Worker(new URL('./worker.js?v=12', import.meta.url), { type: 'module' });
   } catch (e) {
     failEngine({ code: 'worker', message: String(e) });
     return;
@@ -858,7 +858,7 @@ function enterEdit() {
 }
 function exitEdit() {
   editing = false;
-  stroking = false;
+  cancelPending();
   resetZoom();
   stage.classList.remove('editing', 'hover', 'move', 'panning');
   $('#toolbar').hidden = false;
@@ -902,65 +902,130 @@ function pixelData(item) {
   }
   return item.pdata;
 }
-function seedColor(item, x, y, r) {
-  const pd = pixelData(item);
-  const rr = Math.max(2, Math.round(r * 0.6));
-  let R = 0, G = 0, B = 0, n = 0;
-  for (let yy = Math.max(0, Math.floor(y - rr)); yy <= Math.min(pd.height - 1, Math.ceil(y + rr)); yy += 1) {
-    for (let xx = Math.max(0, Math.floor(x - rr)); xx <= Math.min(pd.width - 1, Math.ceil(x + rr)); xx += 1) {
-      if ((xx - x) * (xx - x) + (yy - y) * (yy - y) > rr * rr) continue;
-      const i = (yy * pd.width + xx) * 4;
-      R += pd.data[i]; G += pd.data[i + 1]; B += pd.data[i + 2]; n++;
-    }
-  }
-  return n ? [R / n, G / n, B / n] : [128, 128, 128];
-}
-function paintSmart(item, s, a, b) {
-  const mask = item.mask;
-  const pd = pixelData(item);
-  const r = s.r;
-  const bx0 = Math.floor(Math.min(a[0], b ? b[0] : a[0]) - r - 2);
-  const by0 = Math.floor(Math.min(a[1], b ? b[1] : a[1]) - r - 2);
-  const bx1 = Math.ceil(Math.max(a[0], b ? b[0] : a[0]) + r + 2);
-  const by1 = Math.ceil(Math.max(a[1], b ? b[1] : a[1]) + r + 2);
-  const x0 = Math.max(0, bx0), y0 = Math.max(0, by0);
-  const w = Math.min(mask.width, bx1) - x0, h = Math.min(mask.height, by1) - y0;
-  if (w < 1 || h < 1) return;
+// Magic brush: Der Strich markiert nur einen Bereich. Erst nach dem Loslassen wird berechnet,
+// welche zusammenhängenden, farblich passenden Pixel darin verändert werden.
+function rasterStroke(s, r, x0, y0, w, h) {
   _tmp.width = w; _tmp.height = h;
   const tc = _tmp.getContext('2d', { willReadFrequently: true });
   tc.clearRect(0, 0, w, h);
   tc.save();
   tc.translate(-x0, -y0);
-  paintSeg(tc, { mode: 'restore', r: s.r }, a, b);
+  const seg = { mode: 'restore', r };
+  if (s.pts.length === 1) paintSeg(tc, seg, s.pts[0], null);
+  for (let i = 1; i < s.pts.length; i++) paintSeg(tc, seg, s.pts[i - 1], s.pts[i]);
   tc.restore();
-  const td = tc.getImageData(0, 0, w, h).data;
+  const d = tc.getImageData(0, 0, w, h).data;
+  const out = new Uint8Array(w * h);
+  for (let i = 0; i < out.length; i++) out[i] = d[i * 4 + 3];
+  return out;
+}
+function applySmartStroke(item, s) {
+  const mask = item.mask;
+  const pd = pixelData(item);
+  const r = s.r;
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const q of s.pts) { minX = Math.min(minX, q[0]); minY = Math.min(minY, q[1]); maxX = Math.max(maxX, q[0]); maxY = Math.max(maxY, q[1]); }
+  const x0 = Math.max(0, Math.floor(minX - r - 2)), y0 = Math.max(0, Math.floor(minY - r - 2));
+  const w = Math.min(mask.width, Math.ceil(maxX + r + 2)) - x0, h = Math.min(mask.height, Math.ceil(maxY + r + 2)) - y0;
+  if (w < 1 || h < 1) return;
+  const area = rasterStroke(s, r, x0, y0, w, h);
+  const core = rasterStroke(s, Math.max(1, r * 0.4), x0, y0, w, h);
+  // Startfarbe: Mittelwert und Streuung unter dem Kern des Strichs
+  let R = 0, G = 0, B = 0, n = 0;
+  const pix = (x, y) => ((y0 + y) * pd.width + (x0 + x)) * 4;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    if (core[y * w + x] < 128) continue;
+    const i = pix(x, y);
+    R += pd.data[i]; G += pd.data[i + 1]; B += pd.data[i + 2]; n++;
+  }
+  if (!n) return;
+  R /= n; G /= n; B /= n;
+  let v = 0;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    if (core[y * w + x] < 128) continue;
+    const i = pix(x, y);
+    v += (pd.data[i] - R) ** 2 + (pd.data[i + 1] - G) ** 2 + (pd.data[i + 2] - B) ** 2;
+  }
+  const sd = Math.sqrt(v / n / 3);
+  const [blo, bhi] = SMART_RANGE[s.tol || 'normal'];
+  const lo = Math.max(blo, sd * 1.5), hi = lo + (bhi - blo);
+  const dist = (x, y) => {
+    const i = pix(x, y);
+    const dr = pd.data[i] - R, dg = pd.data[i + 1] - G, db = pd.data[i + 2] - B;
+    return Math.sqrt(dr * dr + dg * dg + db * db);
+  };
+  // Zusammenhängende Fläche (Flood-Fill) ab dem Kern, nur innerhalb des markierten Bereichs
+  const seen = new Uint8Array(w * h);
+  const stack = new Int32Array(w * h);
+  let sp = 0;
+  for (let i = 0; i < w * h; i++) if (core[i] >= 128 && area[i]) { seen[i] = 1; stack[sp++] = i; }
+  while (sp) {
+    const i = stack[--sp];
+    const x = i % w, y = (i / w) | 0;
+    if (x > 0) { const j = i - 1; if (!seen[j] && area[j] && dist(x - 1, y) < hi) { seen[j] = 1; stack[sp++] = j; } }
+    if (x < w - 1) { const j = i + 1; if (!seen[j] && area[j] && dist(x + 1, y) < hi) { seen[j] = 1; stack[sp++] = j; } }
+    if (y > 0) { const j = i - w; if (!seen[j] && area[j] && dist(x, y - 1) < hi) { seen[j] = 1; stack[sp++] = j; } }
+    if (y < h - 1) { const j = i + w; if (!seen[j] && area[j] && dist(x, y + 1) < hi) { seen[j] = 1; stack[sp++] = j; } }
+  }
   const mc = mask.getContext('2d', { willReadFrequently: true });
   const md = mc.getImageData(x0, y0, w, h);
   const m = md.data;
-  const [lo, hi] = SMART_RANGE[s.tol || 'normal'];
-  const sc = s.seed;
   const erase = s.mode === 'erase';
-  for (let yy = 0; yy < h; yy++) {
-    for (let xx = 0; xx < w; xx++) {
-      const ti = (yy * w + xx) * 4 + 3;
-      const ta = td[ti];
-      if (!ta) continue;
-      const pi = ((y0 + yy) * pd.width + (x0 + xx)) * 4;
-      const dr = pd.data[pi] - sc[0], dg = pd.data[pi + 1] - sc[1], db = pd.data[pi + 2] - sc[2];
-      const d = Math.sqrt(dr * dr + dg * dg + db * db);
-      const k = d <= lo ? 1 : d >= hi ? 0 : (hi - d) / (hi - lo);
-      const amt = (ta / 255) * k;
-      if (amt <= 0) continue;
-      const mi = (yy * w + xx) * 4;
-      if (erase) m[mi + 3] = Math.round(m[mi + 3] * (1 - amt));
-      else { m[mi] = m[mi + 1] = m[mi + 2] = 255; m[mi + 3] = Math.round(m[mi + 3] + (255 - m[mi + 3]) * amt); }
-    }
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x;
+    if (!seen[i]) continue;
+    const d = dist(x, y);
+    const k = d <= lo ? 1 : d >= hi ? 0 : (hi - d) / (hi - lo);
+    const amt = (area[i] / 255) * k;
+    if (amt <= 0) continue;
+    const mi = i * 4;
+    if (erase) m[mi + 3] = Math.round(m[mi + 3] * (1 - amt));
+    else { m[mi] = m[mi + 1] = m[mi + 2] = 255; m[mi + 3] = Math.round(m[mi + 3] + (255 - m[mi + 3]) * amt); }
   }
   mc.putImageData(md, x0, y0);
 }
 function strokeSeg(item, s, a, b) {
-  if (s.seed) paintSmart(item, s, a, b);
-  else paintSeg(item.mask.getContext('2d'), s, a, b);
+  paintSeg(item.mask.getContext('2d'), s, a, b);
+}
+// Markierung (Vorschau) während des Ziehens
+let pending = null;
+let markCanvas = null;
+function markCtx() {
+  if (!markCanvas) {
+    markCanvas = document.createElement('canvas');
+    markCanvas.className = 'c-mark';
+    stage.appendChild(markCanvas);
+  }
+  const m = current.mask;
+  if (markCanvas.width !== m.width || markCanvas.height !== m.height) { markCanvas.width = m.width; markCanvas.height = m.height; }
+  return markCanvas.getContext('2d');
+}
+function drawMark(s, a, b) {
+  const ctx = markCtx();
+  ctx.save();
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  ctx.lineWidth = s.r * 2;
+  ctx.strokeStyle = ctx.fillStyle = s.mode === 'erase' ? '#ff3b30' : '#30d158';
+  ctx.beginPath();
+  if (!b) { ctx.arc(a[0], a[1], s.r, 0, Math.PI * 2); ctx.fill(); }
+  else { ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke(); }
+  ctx.restore();
+}
+function clearMark() { if (markCanvas) markCanvas.getContext('2d').clearRect(0, 0, markCanvas.width, markCanvas.height); }
+function cancelPending() { pending = null; stroking = false; clearMark(); }
+function finishPending() {
+  const s = pending, it = current;
+  pending = null;
+  stroking = false;
+  if (!s || !it) return;
+  const badge = $('#calcBadge');
+  badge.hidden = false;
+  setTimeout(() => {
+    try { applySmartStroke(it, s); it.strokes.push(s); } catch (err) { console.warn('magic brush failed', err); }
+    clearMark();
+    badge.hidden = true;
+    if (current === it) { compose(); updateUndo(); }
+  }, 30);
 }
 function replay(item) {
   const ctx = item.mask.getContext('2d');
@@ -968,6 +1033,7 @@ function replay(item) {
   ctx.clearRect(0, 0, item.mask.width, item.mask.height);
   ctx.drawImage(item.base, 0, 0);
   for (const s of item.strokes) {
+    if (s.smart) { applySmartStroke(item, s); continue; }
     if (s.pts.length === 1) strokeSeg(item, s, s.pts[0], null);
     for (let i = 1; i < s.pts.length; i++) strokeSeg(item, s, s.pts[i - 1], s.pts[i]);
   }
@@ -985,7 +1051,14 @@ function startStroke(e) {
   }
   const p = maskPoint(e);
   const s = { mode: tool, r: Math.max(0.8, (brushCss / 2) * p.k), pts: [[p.x, p.y]] };
-  if (smart) { s.seed = seedColor(it, p.x, p.y, s.r); s.tol = smartTol; }
+  if (smart) {
+    s.smart = true; s.tol = smartTol;
+    pending = s;
+    drawMark(s, s.pts[0], null);
+    stroking = true;
+    stage.setPointerCapture(e.pointerId);
+    return;
+  }
   it.strokes.push(s);
   strokeSeg(it, s, s.pts[0], null);
   stroking = true;
@@ -995,7 +1068,7 @@ function startStroke(e) {
 }
 function moveStroke(e) {
   const it = current;
-  const s = it.strokes[it.strokes.length - 1];
+  const s = pending || it.strokes[it.strokes.length - 1];
   const list = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
   const ctx = it.mask.getContext('2d');
   for (const ev of list.length ? list : [e]) {
@@ -1003,9 +1076,10 @@ function moveStroke(e) {
     const prev = s.pts[s.pts.length - 1];
     if (Math.abs(prev[0] - p.x) < 0.3 && Math.abs(prev[1] - p.y) < 0.3) continue;
     s.pts.push([p.x, p.y]);
-    strokeSeg(it, s, prev, [p.x, p.y]);
+    if (pending) drawMark(s, prev, [p.x, p.y]);
+    else strokeSeg(it, s, prev, [p.x, p.y]);
   }
-  scheduleCompose();
+  if (!pending) scheduleCompose();
 }
 function undo() {
   const it = current;
@@ -1031,7 +1105,8 @@ stage.addEventListener('pointerdown', (e) => {
     e.preventDefault();
     ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (e.pointerType === 'touch' && ptrs.size >= 2) {
-      if (stroking) { stroking = false; undo(); }
+      if (pending) cancelPending();
+      else if (stroking) { stroking = false; undo(); }
       panning = null;
       gesture = gestureState();
       return;
@@ -1082,6 +1157,8 @@ const endPointer = (e) => {
     if (panning && panning.id === e.pointerId) { panning = null; stage.classList.remove('panning'); }
     if (ptrs.size < 2) gesture = null;
   }
+  if (pending && e && e.type === 'pointerup') finishPending();
+  else if (pending) cancelPending();
   dragging = false; stroking = false;
 };
 stage.addEventListener('pointerup', endPointer);
