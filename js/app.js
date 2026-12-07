@@ -102,7 +102,7 @@ function startEngine() {
   Object.assign(engine, { loaded: 0, total: 0, cached: false, stage: '', err: null });
   updateStatus();
   try {
-    worker = new Worker(new URL('./worker.js?v=9', import.meta.url), { type: 'module' });
+    worker = new Worker(new URL('./worker.js?v=10', import.meta.url), { type: 'module' });
   } catch (e) {
     failEngine({ code: 'worker', message: String(e) });
     return;
@@ -817,6 +817,7 @@ function enterEdit() {
   stage.classList.add('editing');
   $('#toolbar').hidden = true;
   $('#toolbarEdit').hidden = false;
+  $('#btnHome').parentElement.hidden = true;
   sizeCursor();
   updateUndo();
 }
@@ -826,6 +827,7 @@ function exitEdit() {
   stage.classList.remove('editing', 'hover');
   $('#toolbar').hidden = false;
   $('#toolbarEdit').hidden = true;
+  $('#btnHome').parentElement.hidden = false;
 }
 function sizeCursor() {
   brushCursor.style.width = brushCursor.style.height = brushCss + 'px';
@@ -1064,6 +1066,7 @@ fileInput.addEventListener('change', () => { const f = Array.from(fileInput.file
 $('#btnAdd').addEventListener('click', () => fileInput.click());
 $('#btnDownload').addEventListener('click', download);
 $('#btnEdit').addEventListener('click', enterEdit);
+$('#btnHome').addEventListener('click', () => { if (editing) { exitEdit(); compose(); } setView('idle'); });
 $('#btnDone').addEventListener('click', () => { exitEdit(); compose(); });
 $('#btnUndo').addEventListener('click', undo);
 $('#smart').addEventListener('change', (e) => { smart = e.target.checked; $('#smartTol').disabled = !smart; });
