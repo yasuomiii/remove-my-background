@@ -348,9 +348,13 @@ async function infer(input) {
   }
   const alreadyProb = min >= 0 && max <= 1.0001;
   const out = new Uint8Array(n);
-  for (let i = 0; i < n; i++) {
-    const p = alreadyProb ? vals[i] : 1 / (1 + Math.exp(-vals[i]));
-    out[i] = Math.max(0, Math.min(255, Math.round(p * 255)));
+  if (alreadyProb) {
+    // Wie bei rembg: Ausgabe auf 0..1 strecken. Schwächere Modelle (oder der CPU-Modus) liefern sonst blasse, nicht gesättigte Masken.
+    const range = max - min;
+    const scale = range > 0.05 ? 1 / range : 1;
+    for (let i = 0; i < n; i++) out[i] = Math.max(0, Math.min(255, Math.round((vals[i] - min) * scale * 255)));
+  } else {
+    for (let i = 0; i < n; i++) out[i] = Math.max(0, Math.min(255, Math.round((1 / (1 + Math.exp(-vals[i]))) * 255)));
   }
   if (t.dispose) t.dispose();
   return { alpha: out, side };
