@@ -8,7 +8,7 @@
   <meta name="theme-color" content="#f5f5f7" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="css/style.css?v=7">
+  <link rel="stylesheet" href="css/style.css?v=8">
 </head>
 <body>
   <div class="aurora" aria-hidden="true"><i></i><i></i><i></i></div>
@@ -117,6 +117,11 @@
             <span>Size</span>
             <input type="range" id="brushSize" min="6" max="140" value="40" aria-label="Brush size">
           </label>
+          <label class="size smartopt" title="Only changes pixels with a similar color to where you start, so you cannot accidentally paint over other parts">
+            <input type="checkbox" id="smart" checked>
+            <span>Magic brush</span>
+            <select id="smartTol" aria-label="Magic brush strength"><option value="low">Precise</option><option value="normal" selected>Normal</option><option value="high">Wide</option></select>
+          </label>
           <div class="actions">
             <button class="btn" id="btnUndo" type="button" disabled>Undo</button>
             <button class="btn primary" id="btnDone" type="button">Done</button>
@@ -134,6 +139,6 @@
   <input type="file" id="file" accept="image/*" multiple hidden>
 
   <noscript><p class="noscript">This page needs JavaScript to run the AI in your browser.</p></noscript>
-  <script type="module" src="js/app.js?v=7"></script>
+  <script type="module" src="js/app.js?v=8"></script>
 </body>
 </html>

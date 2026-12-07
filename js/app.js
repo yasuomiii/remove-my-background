@@ -102,7 +102,7 @@ function startEngine() {
   Object.assign(engine, { loaded: 0, total: 0, cached: false, stage: '', err: null });
   updateStatus();
   try {
-    worker = new Worker(new URL('./worker.js?v=7', import.meta.url), { type: 'module' });
+    worker = new Worker(new URL('./worker.js?v=8', import.meta.url), { type: 'module' });
   } catch (e) {
     failEngine({ code: 'worker', message: String(e) });
     return;
@@ -846,14 +846,91 @@ function paintSeg(ctx, s, a, b) {
   else { ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke(); }
   ctx.restore();
 }
+
+// ---- Smarter Pinsel: wirkt nur auf Pixel, die farblich zur Stelle passen, an der der Strich beginnt ----
+let smart = true;
+let smartTol = 'normal';
+const SMART_RANGE = { low: [18, 40], normal: [30, 70], high: [50, 110] };
+const _tmp = document.createElement('canvas');
+function pixelData(item) {
+  if (!item.pdata || item.pdata.width !== item.mask.width) {
+    const c = document.createElement('canvas');
+    c.width = item.mask.width; c.height = item.mask.height;
+    const cx = c.getContext('2d', { willReadFrequently: true });
+    cx.drawImage(item.preview, 0, 0, c.width, c.height);
+    item.pdata = cx.getImageData(0, 0, c.width, c.height);
+    c.width = 0;
+  }
+  return item.pdata;
+}
+function seedColor(item, x, y, r) {
+  const pd = pixelData(item);
+  const rr = Math.max(2, Math.round(r * 0.6));
+  let R = 0, G = 0, B = 0, n = 0;
+  for (let yy = Math.max(0, Math.floor(y - rr)); yy <= Math.min(pd.height - 1, Math.ceil(y + rr)); yy += 1) {
+    for (let xx = Math.max(0, Math.floor(x - rr)); xx <= Math.min(pd.width - 1, Math.ceil(x + rr)); xx += 1) {
+      if ((xx - x) * (xx - x) + (yy - y) * (yy - y) > rr * rr) continue;
+      const i = (yy * pd.width + xx) * 4;
+      R += pd.data[i]; G += pd.data[i + 1]; B += pd.data[i + 2]; n++;
+    }
+  }
+  return n ? [R / n, G / n, B / n] : [128, 128, 128];
+}
+function paintSmart(item, s, a, b) {
+  const mask = item.mask;
+  const pd = pixelData(item);
+  const r = s.r;
+  const bx0 = Math.floor(Math.min(a[0], b ? b[0] : a[0]) - r - 2);
+  const by0 = Math.floor(Math.min(a[1], b ? b[1] : a[1]) - r - 2);
+  const bx1 = Math.ceil(Math.max(a[0], b ? b[0] : a[0]) + r + 2);
+  const by1 = Math.ceil(Math.max(a[1], b ? b[1] : a[1]) + r + 2);
+  const x0 = Math.max(0, bx0), y0 = Math.max(0, by0);
+  const w = Math.min(mask.width, bx1) - x0, h = Math.min(mask.height, by1) - y0;
+  if (w < 1 || h < 1) return;
+  _tmp.width = w; _tmp.height = h;
+  const tc = _tmp.getContext('2d', { willReadFrequently: true });
+  tc.clearRect(0, 0, w, h);
+  tc.save();
+  tc.translate(-x0, -y0);
+  paintSeg(tc, { mode: 'restore', r: s.r }, a, b);
+  tc.restore();
+  const td = tc.getImageData(0, 0, w, h).data;
+  const mc = mask.getContext('2d', { willReadFrequently: true });
+  const md = mc.getImageData(x0, y0, w, h);
+  const m = md.data;
+  const [lo, hi] = SMART_RANGE[s.tol || 'normal'];
+  const sc = s.seed;
+  const erase = s.mode === 'erase';
+  for (let yy = 0; yy < h; yy++) {
+    for (let xx = 0; xx < w; xx++) {
+      const ti = (yy * w + xx) * 4 + 3;
+      const ta = td[ti];
+      if (!ta) continue;
+      const pi = ((y0 + yy) * pd.width + (x0 + xx)) * 4;
+      const dr = pd.data[pi] - sc[0], dg = pd.data[pi + 1] - sc[1], db = pd.data[pi + 2] - sc[2];
+      const d = Math.sqrt(dr * dr + dg * dg + db * db);
+      const k = d <= lo ? 1 : d >= hi ? 0 : (hi - d) / (hi - lo);
+      const amt = (ta / 255) * k;
+      if (amt <= 0) continue;
+      const mi = (yy * w + xx) * 4;
+      if (erase) m[mi + 3] = Math.round(m[mi + 3] * (1 - amt));
+      else { m[mi] = m[mi + 1] = m[mi + 2] = 255; m[mi + 3] = Math.round(m[mi + 3] + (255 - m[mi + 3]) * amt); }
+    }
+  }
+  mc.putImageData(md, x0, y0);
+}
+function strokeSeg(item, s, a, b) {
+  if (s.seed) paintSmart(item, s, a, b);
+  else paintSeg(item.mask.getContext('2d'), s, a, b);
+}
 function replay(item) {
   const ctx = item.mask.getContext('2d');
   ctx.globalCompositeOperation = 'source-over';
   ctx.clearRect(0, 0, item.mask.width, item.mask.height);
   ctx.drawImage(item.base, 0, 0);
   for (const s of item.strokes) {
-    if (s.pts.length === 1) paintSeg(ctx, s, s.pts[0], null);
-    for (let i = 1; i < s.pts.length; i++) paintSeg(ctx, s, s.pts[i - 1], s.pts[i]);
+    if (s.pts.length === 1) strokeSeg(item, s, s.pts[0], null);
+    for (let i = 1; i < s.pts.length; i++) strokeSeg(item, s, s.pts[i - 1], s.pts[i]);
   }
 }
 function maskPoint(e) {
@@ -869,8 +946,9 @@ function startStroke(e) {
   }
   const p = maskPoint(e);
   const s = { mode: tool, r: Math.max(0.8, (brushCss / 2) * p.k), pts: [[p.x, p.y]] };
+  if (smart) { s.seed = seedColor(it, p.x, p.y, s.r); s.tol = smartTol; }
   it.strokes.push(s);
-  paintSeg(it.mask.getContext('2d'), s, s.pts[0], null);
+  strokeSeg(it, s, s.pts[0], null);
   stroking = true;
   stage.setPointerCapture(e.pointerId);
   scheduleCompose();
@@ -886,7 +964,7 @@ function moveStroke(e) {
     const prev = s.pts[s.pts.length - 1];
     if (Math.abs(prev[0] - p.x) < 0.3 && Math.abs(prev[1] - p.y) < 0.3) continue;
     s.pts.push([p.x, p.y]);
-    paintSeg(ctx, s, prev, [p.x, p.y]);
+    strokeSeg(it, s, prev, [p.x, p.y]);
   }
   scheduleCompose();
 }
@@ -988,6 +1066,8 @@ $('#btnDownload').addEventListener('click', download);
 $('#btnEdit').addEventListener('click', enterEdit);
 $('#btnDone').addEventListener('click', () => { exitEdit(); compose(); });
 $('#btnUndo').addEventListener('click', undo);
+$('#smart').addEventListener('change', (e) => { smart = e.target.checked; $('#smartTol').disabled = !smart; });
+$('#smartTol').addEventListener('change', (e) => { smartTol = e.target.value; });
 $('#brushSize').addEventListener('input', (e) => { brushCss = Number(e.target.value); sizeCursor(); });
 document.querySelectorAll('.seg button').forEach((b) => b.addEventListener('click', () => {
   tool = b.dataset.tool;
