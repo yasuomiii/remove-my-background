@@ -5,11 +5,20 @@ const SIZE = 1024; // Eingabegröße des Modells
 const CACHE_NAME = 'hintergrund-entferner-modell-isnet-v1';
 // Modell: IS-Net (general use, Apache-2.0). Es liegt in Teilen im Repository (models/), weil GitHub max. 100 MB pro Datei erlaubt.
 const MODELS = {
+  // Bestes Modell: BRIA RMBG-1.4 (gleiche Architektur wie IS-Net, aber auf hochwertigen Daten trainiert). Wird von Hugging Face geladen.
+  rmbg: {
+    url: 'https://huggingface.co/briaai/RMBG-1.4/resolve/main/onnx/model.onnx',
+    approx: 176e6,
+    size: 1024,
+    mean: [0.5, 0.5, 0.5],
+    std: 1,
+  },
   fp32: {
     url: 'https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-general-use.onnx',
     localParts: [0, 1, 2, 3].map((i) => new URL('../models/isnet-general-use.onnx.part0' + i, import.meta.url).href),
     approx: 178.6e6,
     size: 1024,
+    mean: [0.485, 0.456, 0.406],
     std: 1,
   },
   // Kleines Notfall-Modell (U²-Netp, Apache-2.0): läuft auch auf schwachen Geräten, aber mit gröberen Kanten.
@@ -18,6 +27,7 @@ const MODELS = {
     localParts: [new URL('../models/u2netp.onnx', import.meta.url).href],
     approx: 4.6e6,
     size: 320,
+    mean: [0.485, 0.456, 0.406],
     std: 0.229,
   },
 };
@@ -215,7 +225,9 @@ async function detectPlans(force) {
   } catch (_) { /* kein WebGPU */ }
   const plans = [];
   if (force === 'small') return [{ ep: 'wasm', key: 'small' }];
-  if (gpu && force !== 'wasm') plans.push({ ep: 'webgpu', key: 'fp32' });
+  if (force === 'isnet') return [{ ep: 'wasm', key: 'fp32' }];
+  if (gpu && force !== 'wasm') plans.push({ ep: 'webgpu', key: 'rmbg' });
+  plans.push({ ep: 'wasm', key: 'rmbg' });
   plans.push({ ep: 'wasm', key: 'fp32' });
   return plans;
 }
@@ -269,7 +281,9 @@ async function init(force) {
   await loadOrt();
   const plans = await detectPlans(force);
   let lastErr = null;
+  let skipRmbg = false;
   for (const plan of plans) {
+    if (skipRmbg && plan.key === 'rmbg') continue;
     try {
       session = await createSession(plan);
       if (plan.ep === 'webgpu') {
@@ -287,14 +301,17 @@ async function init(force) {
         if (gpuErrors > 0) throw new AppError('init', 'GPU-Fehler: ' + String(gpuMsg || '').slice(0, 120));
       }
       backend = plan.ep;
-      post({ type: 'ready', backend: plan.ep, precision: plan.key, size: MODELS[plan.key].size, std: MODELS[plan.key].std });
+      post({ type: 'ready', backend: plan.ep, precision: plan.key, size: MODELS[plan.key].size, std: MODELS[plan.key].std, mean: MODELS[plan.key].mean });
       return;
     } catch (e) {
       lastErr = e;
       try { if (session && session.release) session.release().catch(() => {}); } catch (_) { /* egal */ }
       session = null;
-      if (e instanceof AppError && e.code === 'download') throw e; // Netzwerkproblem: nicht weiter probieren
-      if (plan.ep === 'webgpu' && force !== 'wasm' && force !== 'small') {
+      if (e instanceof AppError && e.code === 'download') {
+        if (plan.key === 'rmbg') { skipRmbg = true; continue; } // Hugging Face nicht erreichbar: gebündeltes Modell nehmen
+        throw e; // Netzwerkproblem: nicht weiter probieren
+      }
+      if (plan.ep === 'webgpu' && force !== 'wasm' && force !== 'small' && force !== 'isnet') {
         // GPU hat versagt: der Speicher dieses Workers ist belegt. Die Seite startet einen frischen Worker im Kompatibilitätsmodus.
         const er = new AppError('init', 'GPU: ' + String((e && e.message) || e).slice(0, 120));
         er.retryWasm = true;

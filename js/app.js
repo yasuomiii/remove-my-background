@@ -13,7 +13,6 @@ const MAX_SIDE = IS_MOBILE ? 6000 : 9000;
 const PREVIEW_SIDE = 2048;
 const MAX_FILE_BYTES = 80 * 1024 * 1024;
 const MAX_ITEMS = 12;
-const MEAN = [0.485, 0.456, 0.406];
 
 // ---------- Elemente ----------
 const app = $('#app');
@@ -103,7 +102,7 @@ function startEngine() {
   Object.assign(engine, { loaded: 0, total: 0, cached: false, stage: '', err: null });
   updateStatus();
   try {
-    worker = new Worker(new URL('./worker.js?v=6', import.meta.url), { type: 'module' });
+    worker = new Worker(new URL('./worker.js?v=7', import.meta.url), { type: 'module' });
   } catch (e) {
     failEngine({ code: 'worker', message: String(e) });
     return;
@@ -126,7 +125,7 @@ function onWorkerMessage(ev) {
     updateStatus();
   } else if (m.type === 'ready') {
     engineState = 'ready';
-    engine.backend = m.backend; engine.precision = m.precision; engine.size = m.size; engine.std = m.std; engine.stage = 'ready';
+    engine.backend = m.backend; engine.precision = m.precision; engine.size = m.size; engine.std = m.std; engine.mean = m.mean; engine.stage = 'ready';
     updateStatus(true);
     const w = waiters; waiters = [];
     w.forEach((x) => x.resolve());
@@ -151,11 +150,11 @@ function onWorkerMessage(ev) {
       engine.forced = 'wasm';
       startEngine();
     } else if (m.fatal && (m.code === 'init' || m.code === 'oom') && engine.forced !== 'small') {
-      console.warn('Full model failed to start, switching to the small model:', m.message);
+      console.warn('Model failed to start, switching to a simpler one:', m.message);
       try { if (worker) worker.terminate(); } catch (_) { /* egal */ }
       worker = null;
       engineState = 'idle';
-      engine.forced = 'small';
+      engine.forced = engine.forced === 'isnet' ? 'small' : 'isnet';
       startEngine();
     } else if (m.fatal) {
       failEngine({ code: m.code, message: m.message });
@@ -395,6 +394,7 @@ async function pump() {
 function buildInput(item) {
   const SIZE = inputSize();
   const sd = engine.std || 1;
+  const MEAN = engine.mean || [0.485, 0.456, 0.406];
   const c = document.createElement('canvas');
   c.width = SIZE; c.height = SIZE;
   const ctx = c.getContext('2d', { willReadFrequently: true });
@@ -473,7 +473,11 @@ async function processItem(item) {
     }
   } catch (e) {
     if (item.removed) return;
-    const nextMode = e && !ENGINE_CODES.has(e.code) ? (engine.backend === 'webgpu' && engine.forced !== 'wasm' ? 'wasm' : (engine.forced !== 'small' ? 'small' : null)) : null;
+    const nextMode = e && !ENGINE_CODES.has(e.code)
+      ? (engine.backend === 'webgpu' && engine.forced !== 'wasm' ? 'wasm'
+        : engine.precision === 'rmbg' ? 'isnet'
+        : engine.precision === 'fp32' ? 'small' : null)
+      : null;
     if (nextMode) {
       console.warn('WebGPU run failed, retrying in compatibility mode:', e);
       // Die Grafikbeschleunigung hängt: automatisch in den Kompatibilitätsmodus wechseln und das Bild noch einmal rechnen.
@@ -488,7 +492,7 @@ async function processItem(item) {
       item.phase = 'prepare';
       item.wasModelLoad = false;
       item.prog = { target: 0, shown: 0 };
-      toast(nextMode === 'wasm' ? 'Graphics acceleration failed. Switching to compatibility mode.' : 'The full AI model does not run here. Switching to the small model (rougher edges).', 6500);
+      toast(nextMode === 'wasm' ? 'Graphics acceleration failed. Switching to compatibility mode.' : nextMode === 'isnet' ? 'The best AI model does not run here. Switching to a simpler one.' : 'The AI model does not run here. Switching to the small model (rougher edges).', 6500);
       updateStatus();
       return;
     }
