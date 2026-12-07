@@ -5,7 +5,8 @@ const SIZE = 1024; // Eingabegröße des Modells
 const CACHE_NAME = 'hintergrund-entferner-modell-v1';
 const MODEL_BASE = 'https://huggingface.co/onnx-community/BiRefNet_lite-ONNX/resolve/main/onnx/';
 const MODELS = {
-  fp16: { url: MODEL_BASE + 'model_fp16.onnx', approx: 115e6 },
+  // Das Modell liegt in Teilen im Repository (models/), weil GitHub max. 100 MB pro Datei erlaubt. Ist die Datei nicht erreichbar, wird Hugging Face genutzt.
+  fp16: { url: MODEL_BASE + 'model_fp16.onnx', localParts: [0, 1, 2, 3].map((i) => new URL('../models/model_fp16.onnx.part0' + i, import.meta.url).href), approx: 115e6 },
   fp32: { url: MODEL_BASE + 'model.onnx', approx: 224e6 },
 };
 
@@ -82,8 +83,25 @@ async function loadOrt() {
 }
 
 // ---------- Modell laden (mit Cache) ----------
+async function fetchParts(urls, approx) {
+  const chunks = [];
+  let loaded = 0;
+  let lastPost = 0;
+  for (const u of urls) {
+    const r = await fetch(u);
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const b = new Uint8Array(await r.arrayBuffer());
+    chunks.push(b);
+    loaded += b.byteLength;
+    post({ type: 'progress', stage: 'download', loaded, total: Math.max(approx, loaded), cached: false });
+  }
+  if (loaded < 1e6) throw new Error('incomplete');
+  post({ type: 'progress', stage: 'download', loaded, total: loaded, cached: false });
+  return new Blob(chunks, { type: 'application/octet-stream' });
+}
+
 async function getModelBuffer(key) {
-  const { url, approx } = MODELS[key];
+  const { url, localParts, approx } = MODELS[key];
   let cache = null;
   try { cache = await caches.open(CACHE_NAME); } catch (_) { /* z. B. privater Modus */ }
 
@@ -99,6 +117,17 @@ async function getModelBuffer(key) {
         await cache.delete(url);
       }
     } catch (_) { /* Cache kaputt, neu laden */ }
+  }
+
+  if (localParts) {
+    try {
+      const blob = await fetchParts(localParts, approx);
+      if (cache) {
+        try { await cache.put(url, new Response(blob, { headers: { 'content-type': 'application/octet-stream' } })); }
+        catch (_) { post({ type: 'notice', code: 'nocache' }); }
+      }
+      return await blob.arrayBuffer();
+    } catch (_) { /* lokal nicht verfügbar, weiter mit Hugging Face */ }
   }
 
   const ctrl = new AbortController();
