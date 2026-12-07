@@ -281,6 +281,12 @@ async function init(force) {
       try { if (session && session.release) session.release().catch(() => {}); } catch (_) { /* egal */ }
       session = null;
       if (e instanceof AppError && e.code === 'download') throw e; // Netzwerkproblem: nicht weiter probieren
+      if (plan.ep === 'webgpu' && force !== 'wasm') {
+        // GPU hat versagt: der Speicher dieses Workers ist belegt. Die Seite startet einen frischen Worker im Kompatibilitätsmodus.
+        const er = new AppError('init', 'GPU: ' + String((e && e.message) || e).slice(0, 120));
+        er.retryWasm = true;
+        throw er;
+      }
     }
   }
   throw new AppError('init', 'Die KI konnte auf diesem Gerät nicht gestartet werden. ' + (lastErr && lastErr.message ? '(' + lastErr.message + ')' : ''));
@@ -336,7 +342,7 @@ self.onmessage = (ev) => {
       initPromise = init(m.force).catch((e) => {
         initPromise = null;
         const c = classify(e);
-        post({ type: 'error', code: c.code, message: c.message, fatal: true });
+        post({ type: 'error', code: c.code, message: c.message, fatal: true, retryWasm: !!e.retryWasm });
       });
     }
   } else if (m.type === 'run') {

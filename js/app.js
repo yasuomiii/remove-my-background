@@ -142,6 +142,14 @@ function onWorkerMessage(ev) {
     if (m.id != null) {
       const p = pendingRuns.get(m.id);
       if (p) { pendingRuns.delete(m.id); clearTimeout(p.timer); p.reject({ code: m.code, message: m.message }); }
+    } else if (m.fatal && m.retryWasm && engine.forced !== 'wasm') {
+      // WebGPU funktioniert nicht: mit einem frischen Worker im Kompatibilitätsmodus neu starten.
+      console.warn('WebGPU failed, switching to compatibility mode:', m.message);
+      try { if (worker) worker.terminate(); } catch (_) { /* egal */ }
+      worker = null;
+      engineState = 'idle';
+      engine.forced = 'wasm';
+      startEngine();
     } else if (m.fatal) {
       failEngine({ code: m.code, message: m.message });
     }
