@@ -151,6 +151,7 @@ function onWorkerMessage(ev) {
 function failEngine(err) {
   engineState = 'failed';
   engine.err = err;
+  console.error('AI engine failed:', err);
   try { if (worker) worker.terminate(); } catch (_) { /* egal */ }
   worker = null;
   const w = waiters; waiters = [];
@@ -192,6 +193,12 @@ function updateStatus(pop) {
   } else if (engineState === 'failed') {
     state = 'error';
     text = 'AI unavailable';
+    const er = engine.err;
+    if (er) {
+      const d = String((er.code || 'error') + ': ' + (er.message || er)).slice(0, 140);
+      text += ' (' + d + ')';
+      el.title = d;
+    }
   } else if (engineState === 'loading') {
     if (engine.stage === 'download' && !engine.cached && engine.total) {
       text = 'Loading AI · ' + Math.floor((engine.loaded / engine.total) * 100) + '%';
