@@ -84,7 +84,7 @@ function explain(e) {
       return { title: 'This is taking too long', text: 'The calculation did not respond.', hint: 'Try again, preferably with a smaller image.' };
     default:
       if (/memory|alloc|out of/i.test(raw)) return { title: 'Not enough memory', text: 'There is not enough memory for this image.', hint: 'Close other tabs or use a smaller image.' };
-      return { title: 'Something went wrong', text: 'The image could not be processed.', hint: 'Try again or use a different image.' };
+      return { title: 'Something went wrong', text: 'The image could not be processed.', hint: 'Try again or use a different image.' + (raw ? ' (Details: ' + raw.slice(0, 160) + ')' : '') };
   }
 }
 const ENGINE_CODES = new Set(['lib', 'download', 'init', 'worker']);
@@ -464,7 +464,8 @@ async function processItem(item) {
     }
   } catch (e) {
     if (item.removed) return;
-    if (e && (e.code === 'stall' || e.code === 'timeout') && engine.backend === 'webgpu' && engine.forced !== 'wasm') {
+    if (e && !ENGINE_CODES.has(e.code) && e.code !== 'oom' && engine.backend === 'webgpu' && engine.forced !== 'wasm') {
+      console.warn('WebGPU run failed, retrying in compatibility mode:', e);
       // Die Grafikbeschleunigung hängt: automatisch in den Kompatibilitätsmodus wechseln und das Bild noch einmal rechnen.
       pendingRuns.forEach((p) => clearTimeout(p.timer));
       pendingRuns.clear();
