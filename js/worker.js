@@ -299,8 +299,36 @@ async function infer(input) {
   } else {
     for (let i = 0; i < n; i++) out[i] = Math.round(255 / (1 + Math.exp(-data[i])));
   }
+  decide(out);
   if (t.dispose) t.dispose();
   return { alpha: out, side };
+}
+
+// Unentschlossene Masken (viele Zwischenwerte, wirkt blass/halbtransparent) klar trennen:
+// Schwelle nach Otsu, danach eine steile S-Kurve um diese Schwelle. Gute Masken bleiben unverändert.
+function decide(a) {
+  const n = a.length;
+  const h = new Uint32Array(256);
+  for (let i = 0; i < n; i++) h[a[i]]++;
+  let mid = 0;
+  for (let v = 40; v <= 215; v++) mid += h[v];
+  if (mid / n < 0.12) return;
+  let sum = 0;
+  for (let v = 0; v < 256; v++) sum += v * h[v];
+  let wB = 0, sB = 0, best = -1, thr = 128;
+  for (let v = 0; v < 256; v++) {
+    wB += h[v];
+    if (!wB) continue;
+    const wF = n - wB;
+    if (!wF) break;
+    sB += v * h[v];
+    const d = sB / wB - (sum - sB) / wF;
+    const s = wB * wF * d * d;
+    if (s > best) { best = s; thr = v; }
+  }
+  const lut = new Uint8Array(256);
+  for (let v = 0; v < 256; v++) lut[v] = Math.round(255 / (1 + Math.exp(-(v - thr) / 14)));
+  for (let i = 0; i < n; i++) a[i] = lut[a[i]];
 }
 
 function classify(e) {
