@@ -96,19 +96,49 @@ let waiters = [];
 const pendingRuns = new Map();
 let runCounter = 0;
 
+
+// ---------- Modellwahl ----------
+const MODEL_LIST = [
+  { id: 'rmbg', name: 'RMBG-1.4', desc: 'Best quality · can take longer', force: null },
+  { id: 'fp32', name: 'IS-Net', desc: 'Good quality · balanced', force: 'isnet' },
+  { id: 'small', name: 'Small', desc: 'Fastest · rougher edges', force: 'small' },
+];
+const lsGet = (k, d) => { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (_) { return d; } };
+const lsSet = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (_) { /* privater Modus */ } };
+const modelState = () => lsGet('bgr.models', {});
+function markModel(id, st) {
+  if (!id) return;
+  const m = modelState();
+  if (st) m[id] = st; else delete m[id];
+  lsSet('bgr.models', m);
+}
+const weakDevice = () => !navigator.gpu && (/Mobi|Android|iPhone|iPad/i.test(navigator.userAgent) || (navigator.deviceMemory && navigator.deviceMemory < 4));
+// Empfohlen: das beste Modell, das auf diesem Gerät nicht gescheitert ist
+function recommendedId() {
+  const st = modelState();
+  const order = weakDevice() && st.rmbg !== 'ok' ? ['fp32', 'rmbg', 'small'] : ['rmbg', 'fp32', 'small'];
+  return order.find((id) => st[id] !== 'fail') || 'small';
+}
+function initialForce() {
+  const choice = lsGet('bgr.choice', null);
+  const id = MODEL_LIST.some((m) => m.id === choice) ? choice : recommendedId();
+  return MODEL_LIST.find((m) => m.id === id).force;
+}
+
 function startEngine() {
   if (engineState === 'loading' || engineState === 'ready') return;
   engineState = 'loading';
   Object.assign(engine, { loaded: 0, total: 0, cached: false, stage: '', err: null });
   updateStatus();
   try {
-    worker = new Worker(new URL('./worker.js?v=17', import.meta.url), { type: 'module' });
+    worker = new Worker(new URL('./worker.js?v=19', import.meta.url), { type: 'module' });
   } catch (e) {
     failEngine({ code: 'worker', message: String(e) });
     return;
   }
   worker.onmessage = onWorkerMessage;
   worker.onerror = (ev) => failEngine({ code: 'worker', message: (ev && ev.message) || 'Worker error' });
+  if (!engine.forcedSet) { engine.forced = initialForce(); engine.forcedSet = true; }
   const force = engine.forced || new URLSearchParams(location.search).get('force') || undefined;
   worker.postMessage({ type: 'init', force });
 }
@@ -125,6 +155,8 @@ function onWorkerMessage(ev) {
     updateStatus();
   } else if (m.type === 'ready') {
     engineState = 'ready';
+    if (m.precision !== 'rmbg' && engine.forced !== 'isnet' && engine.forced !== 'small') markModel('rmbg', 'fail');
+    markModel(m.precision, 'ok');
     engine.backend = m.backend; engine.precision = m.precision; engine.size = m.size; engine.std = m.std; engine.mean = m.mean; engine.stage = 'ready';
     updateStatus(true);
     const w = waiters; waiters = [];
@@ -148,13 +180,16 @@ function onWorkerMessage(ev) {
       worker = null;
       engineState = 'idle';
       engine.forced = 'wasm';
+      engine.forcedSet = true;
       startEngine();
     } else if (m.fatal && (m.code === 'init' || m.code === 'oom') && engine.forced !== 'small') {
       console.warn('Model failed to start, switching to a simpler one:', m.message);
+      markModel(engine.forced === 'isnet' ? 'fp32' : 'rmbg', 'fail');
       try { if (worker) worker.terminate(); } catch (_) { /* egal */ }
       worker = null;
       engineState = 'idle';
       engine.forced = engine.forced === 'isnet' ? 'small' : 'isnet';
+      engine.forcedSet = true;
       startEngine();
     } else if (m.fatal) {
       failEngine({ code: m.code, message: m.message });
@@ -226,6 +261,7 @@ function updateStatus(pop) {
   }
   el.dataset.state = state;
   txt.textContent = text;
+  if (typeof modelMenu !== 'undefined' && !modelMenu.hidden) renderModelMenu();
   if (pop && !reduced.matches) { el.classList.remove('pop'); void el.offsetWidth; el.classList.add('pop'); }
 }
 
@@ -447,14 +483,14 @@ async function processItem(item) {
   if (current === item) renderWork(item);
   try {
     await nextFrame();
-    const input = buildInput(item);
-    if (item.removed) return;
     if (engineState !== 'ready') {
       item.phase = 'model';
       item.wasModelLoad = true;
       await whenReady();
     }
     if (item.removed) return;
+    // Erst jetzt, weil Größe und Normalisierung vom geladenen Modell abhängen
+    const input = buildInput(item);
     item.phase = 'infer';
     item.inferStart = performance.now();
     const res = await runInference(input);
@@ -479,6 +515,7 @@ async function processItem(item) {
         : engine.precision === 'fp32' ? 'small' : null)
       : null;
     if (nextMode) {
+      if (nextMode !== 'wasm') markModel(engine.precision, 'fail');
       console.warn('WebGPU run failed, retrying in compatibility mode:', e);
       // Die Grafikbeschleunigung hängt: automatisch in den Kompatibilitätsmodus wechseln und das Bild noch einmal rechnen.
       pendingRuns.forEach((p) => clearTimeout(p.timer));
@@ -487,6 +524,7 @@ async function processItem(item) {
       worker = null;
       engineState = 'idle';
       engine.forced = nextMode;
+      engine.forcedSet = true;
       engine.backend = null;
       item.status = 'queued';
       item.phase = 'prepare';
@@ -1238,6 +1276,61 @@ async function download() {
     label.textContent = 'Herunterladen';
   }
 }
+
+
+// ---------- Modell-Menü ----------
+const modelMenu = $('#modelMenu');
+const statusBtn = $('#status');
+function renderModelMenu() {
+  const st = modelState();
+  const rec = recommendedId();
+  modelMenu.innerHTML = '';
+  for (const m of MODEL_LIST) {
+    const active = engineState === 'ready' && engine.precision === m.id;
+    const b = document.createElement('button');
+    b.type = 'button'; b.className = 'mm-item' + (active ? ' on' : ''); b.setAttribute('role', 'menuitemradio'); b.setAttribute('aria-checked', active ? 'true' : 'false');
+    const name = document.createElement('span'); name.className = 'mm-name'; name.textContent = m.name;
+    if (m.id === rec) { const g = document.createElement('span'); g.className = 'mm-badge'; g.textContent = 'Recommended'; name.appendChild(g); }
+    const desc = document.createElement('span'); desc.className = 'mm-desc'; desc.textContent = m.desc;
+    const state = document.createElement('span'); state.className = 'mm-state';
+    if (active) state.textContent = '✓ Active';
+    else if (st[m.id] === 'fail') { state.textContent = 'Did not work here'; state.classList.add('mm-warn'); }
+    b.append(name, desc, state);
+    b.addEventListener('click', () => chooseModel(m.id));
+    modelMenu.appendChild(b);
+  }
+}
+function openModelMenu(open) {
+  modelMenu.hidden = !open;
+  statusBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  if (open) renderModelMenu();
+}
+function chooseModel(id) {
+  const m = MODEL_LIST.find((x) => x.id === id);
+  openModelMenu(false);
+  if (engineState === 'ready' && engine.precision === id) return;
+  if (items.some((i) => i.status === 'working')) { toast('Please wait until the current image is finished.', 4500); return; }
+  lsSet('bgr.choice', id);
+  markModel(id, null);
+  try { if (worker) worker.terminate(); } catch (_) { /* egal */ }
+  worker = null;
+  engineState = 'idle';
+  engine.forced = m.force; engine.forcedSet = true; engine.backend = null; engine.precision = null;
+  startEngine();
+  const it = current;
+  if (it && it.status === 'done' && !it.strokes.length && !editing) {
+    it.status = 'queued'; it.base = null; it.pdata = null; it.prog = { target: 0, shown: 0 }; it.wasModelLoad = false;
+    showItem(it);
+    ensureTicker();
+    pump();
+    toast('Processing again with ' + m.name + ' …', 4000);
+  } else {
+    toast(m.name + ' will be used for the next image.', 4000);
+  }
+}
+statusBtn.addEventListener('click', (e) => { e.stopPropagation(); openModelMenu(modelMenu.hidden); });
+document.addEventListener('click', (e) => { if (!modelMenu.hidden && !modelMenu.contains(e.target)) openModelMenu(false); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !modelMenu.hidden) { openModelMenu(false); statusBtn.focus(); } });
 
 // ---------- Ereignisse ----------
 $('#pick').addEventListener('click', (e) => { e.stopPropagation(); fileInput.click(); });
