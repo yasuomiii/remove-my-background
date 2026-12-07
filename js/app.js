@@ -28,6 +28,8 @@ const brushCursor = $('#brushCursor');
 const strip = $('#strip');
 const fileInput = $('#file');
 const drop = $('#drop');
+const modelMenu = $('#modelMenu');
+const statusBtn = $('#status');
 
 class UserError extends Error {
   constructor(title, text, hint) { super(text); this.title = title; this.text = text; this.hint = hint || ''; }
@@ -131,7 +133,7 @@ function startEngine() {
   Object.assign(engine, { loaded: 0, total: 0, cached: false, stage: '', err: null });
   updateStatus();
   try {
-    worker = new Worker(new URL('./worker.js?v=19', import.meta.url), { type: 'module' });
+    worker = new Worker(new URL('./worker.js?v=21', import.meta.url), { type: 'module' });
   } catch (e) {
     failEngine({ code: 'worker', message: String(e) });
     return;
@@ -231,10 +233,12 @@ function runInference(input) {
   });
 }
 
+let lastStatusKey = '';
 function updateStatus(pop) {
   const el = $('#status');
   const txt = $('#statusText');
   let state = 'loading';
+  let title = '';
   let text = 'Preparing AI …';
   if (engineState === 'ready') {
     state = 'ready';
@@ -246,7 +250,7 @@ function updateStatus(pop) {
     if (er) {
       const d = String((er.code || 'error') + ': ' + (er.message || er)).slice(0, 140);
       text += ' (' + d + ')';
-      el.title = d;
+      title = d;
     }
   } else if (engineState === 'loading') {
     if (engine.stage === 'download' && !engine.cached && engine.total) {
@@ -259,9 +263,14 @@ function updateStatus(pop) {
   } else if (engineState === 'idle' && saveDataMode) {
     text = 'AI starts with your first image';
   }
-  el.dataset.state = state;
-  txt.textContent = text;
-  if (typeof modelMenu !== 'undefined' && !modelMenu.hidden) renderModelMenu();
+  const key = state + '|' + text + '|' + title;
+  if (key !== lastStatusKey) {
+    lastStatusKey = key;
+    el.dataset.state = state;
+    el.title = title;
+    txt.textContent = text;
+    if (!modelMenu.hidden) renderModelMenu();
+  }
   if (pop && !reduced.matches) { el.classList.remove('pop'); void el.offsetWidth; el.classList.add('pop'); }
 }
 
@@ -353,10 +362,11 @@ async function createItem(file) {
   const mask = document.createElement('canvas');
   mask.width = pw; mask.height = ph;
 
+  bmp.close(); // das Original wird nur zum Herunterladen noch einmal gelesen (spart viel Speicher)
   const item = {
     id: ++itemCounter,
     name: file.name || 'image',
-    bitmap: bmp, W: w, H: h, downscaled,
+    file, W: w, H: h, downscaled,
     preview, mask, base: null, strokes: [],
     status: 'queued', phase: 'prepare', thumb: makeThumb(preview),
     prog: { target: 0, shown: 0 }, error: null, engineFail: false, removed: false, wasModelLoad: false,
@@ -380,10 +390,9 @@ function makeThumb(src) {
 
 function freeItem(item) {
   item.removed = true;
-  try { item.bitmap.close(); } catch (_) { /* egal */ }
   item.preview.width = 0; item.mask.width = 0;
   if (item.base) item.base.width = 0;
-  item.base = null; item.strokes = [];
+  item.base = null; item.pdata = null; item.file = null; item.strokes = [];
 }
 
 async function addFiles(fileList) {
@@ -493,11 +502,13 @@ async function processItem(item) {
     const input = buildInput(item);
     item.phase = 'infer';
     item.inferStart = performance.now();
-    const res = await runInference(input);
+    let res;
+    try { res = await runInference(input); } catch (err) { if (err && typeof err === 'object') err.fromRun = true; throw err; }
     if (item.removed) return;
     engine.lastInferMs = performance.now() - item.inferStart;
     item.phase = 'finish';
     await nextFrame();
+    if (item.removed) return;
     applyMask(item, res.alpha, res.side);
     item.status = 'done';
     item.prog.target = 1;
@@ -509,7 +520,7 @@ async function processItem(item) {
     }
   } catch (e) {
     if (item.removed) return;
-    const nextMode = e && !ENGINE_CODES.has(e.code)
+    const nextMode = e && e.fromRun && !ENGINE_CODES.has(e.code)
       ? (engine.backend === 'webgpu' && engine.forced !== 'wasm' ? 'wasm'
         : engine.precision === 'rmbg' ? 'isnet'
         : engine.precision === 'fp32' ? 'small' : null)
@@ -956,6 +967,7 @@ function rasterStroke(s, r, x0, y0, w, h) {
   const d = tc.getImageData(0, 0, w, h).data;
   const out = new Uint8Array(w * h);
   for (let i = 0; i < out.length; i++) out[i] = d[i * 4 + 3];
+  _tmp.width = 0;
   return out;
 }
 function applySmartStroke(item, s) {
@@ -1109,7 +1121,6 @@ function moveStroke(e) {
   const it = current;
   const s = pending || it.strokes[it.strokes.length - 1];
   const list = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
-  const ctx = it.mask.getContext('2d');
   for (const ev of list.length ? list : [e]) {
     const p = maskPoint(ev);
     const prev = s.pts[s.pts.length - 1];
@@ -1239,15 +1250,19 @@ async function download() {
   const btn = $('#btnDownload');
   const label = $('#dlLabel');
   btn.disabled = true;
-  label.textContent = 'Wird erstellt …';
+  label.textContent = 'Preparing …';
   let c = null;
+  let bmp = null;
   try {
     await nextFrame();
+    bmp = await decodeBitmap(it.file);
     c = document.createElement('canvas');
     c.width = it.W; c.height = it.H;
     const ctx = c.getContext('2d');
     if (!ctx) throw new Error('canvas');
-    ctx.drawImage(it.bitmap, 0, 0);
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(bmp, 0, 0, it.W, it.H);
+    bmp.close(); bmp = null;
     ctx.globalCompositeOperation = 'destination-in';
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
@@ -1271,16 +1286,15 @@ async function download() {
   } catch (e) {
     toast('The image could not be saved. It is probably too large for this device’s memory.', 6500);
   } finally {
+    if (bmp) bmp.close();
     if (c) c.width = 0;
     btn.disabled = false;
-    label.textContent = 'Herunterladen';
+    label.textContent = 'Download';
   }
 }
 
 
 // ---------- Modell-Menü ----------
-const modelMenu = $('#modelMenu');
-const statusBtn = $('#status');
 function renderModelMenu() {
   const st = modelState();
   const rec = recommendedId();
@@ -1340,7 +1354,14 @@ fileInput.addEventListener('change', () => { const f = Array.from(fileInput.file
 $('#btnAdd').addEventListener('click', () => fileInput.click());
 $('#btnDownload').addEventListener('click', download);
 $('#btnEdit').addEventListener('click', enterEdit);
-$('#btnHome').addEventListener('click', () => { if (editing) { exitEdit(); compose(); } setView('idle'); });
+$('#btnHome').addEventListener('click', () => {
+  if (editing) exitEdit();
+  for (const it of items) freeItem(it);
+  items.length = 0;
+  current = null;
+  renderStrip();
+  setView('idle');
+});
 $('#btnDone').addEventListener('click', () => { exitEdit(); compose(); });
 $('#btnUndo').addEventListener('click', undo);
 const zoomCenter = (f) => { const r = stage.getBoundingClientRect(); zoomAt(r.left + r.width / 2, r.top + r.height / 2, zoom * f); };
@@ -1396,7 +1417,5 @@ applyBg();
 setP(0);
 updateStatus();
 if (!saveDataMode) setTimeout(startEngine, 350);
-try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (_) { /* egal */ }
-
-// Für automatische Tests
-window.__bg = { items, get engineState() { return engineState; }, engine };
+// Hilft, dass der Browser das Modell nicht wieder löscht (Firefox würde dafür nachfragen, deshalb dort nicht)
+if (!/Firefox/i.test(navigator.userAgent)) { try { navigator.storage.persist(); } catch (_) { /* egal */ } }

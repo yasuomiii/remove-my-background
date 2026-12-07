@@ -312,7 +312,6 @@ h1 {
   .swatch { width: 28px; height: 28px; }
   .toolbar .actions { width: 100%; }
   .toolbar .actions .btn { flex: 1 1 auto; padding-inline: 14px; }
-  .toolbar.edit .actions { flex-wrap: nowrap; }
   .size { max-width: none; flex-basis: 100%; }
   :root { --maxh: min(58vh, 560px); }
 }
@@ -322,8 +321,6 @@ h1 {
   .aurora i { animation: none !important; }
   .scan, .bar i::after { display: none; }
 }
-
-.smartopt input[type="checkbox"] { width: 18px; height: 18px; min-width: 0; flex: none; }
 
 /* Abgerundetes Kästchen passend zum Rest */
 .smartopt input[type="checkbox"] {
@@ -413,4 +410,4 @@ button.status[aria-expanded="true"] .chev { transform: rotate(180deg); }
 .mm-badge { font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px; background: color-mix(in srgb, #30d158 22%, transparent); color: #1f9d46; }
 @media (prefers-color-scheme: dark) { .mm-badge { color: #4ade80; } }
 .mm-warn { color: var(--danger); }
-@media (max-width: 680px) { button.status { font-size: 12px; padding: 6px 10px; } #statusText { max-width: 52vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } }
+@media (max-width: 680px) { button.status { font-size: 12px; padding: 6px 10px; } #statusText { max-width: calc(100vw - 130px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } }

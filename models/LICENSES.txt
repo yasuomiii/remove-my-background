@@ -1,0 +1,13 @@
+Models used by this page
+
+1. IS-Net "general use" (isnet-general-use.onnx, stored here in 4 parts)
+   Source: https://github.com/xuebinqin/DIS (model) and https://github.com/danielgatis/rembg (ONNX export)
+   License: Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
+
+2. U2-Netp (u2netp.onnx)
+   Source: https://github.com/xuebinqin/U-2-Net (model) and https://github.com/danielgatis/rembg (ONNX export)
+   License: Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
+
+3. BRIA RMBG-1.4 (not stored here; downloaded once by the visitor's browser from huggingface.co/briaai/RMBG-1.4)
+   License: BRIA RMBG-1.4 license - free for non-commercial use only. Commercial use needs a license from BRIA AI.
+   https://huggingface.co/briaai/RMBG-1.4
