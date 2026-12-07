@@ -1,0 +1,315 @@
+// Web Worker: lädt das KI-Modell (BiRefNet Lite, ONNX) und rechnet die Maske aus.
+// Alles läuft lokal im Browser. Bilder werden nirgendwohin gesendet.
+
+const SIZE = 1024; // Eingabegröße des Modells
+const CACHE_NAME = 'hintergrund-entferner-modell-v1';
+const MODEL_BASE = 'https://huggingface.co/onnx-community/BiRefNet_lite-ONNX/resolve/main/onnx/';
+const MODELS = {
+  fp16: { url: MODEL_BASE + 'model_fp16.onnx', approx: 115e6 },
+  fp32: { url: MODEL_BASE + 'model.onnx', approx: 224e6 },
+};
+
+let ort = null;
+let session = null;
+let inName = null;
+let outName = null;
+let inType = null; // 'float32' | 'float16' | null (unbekannt)
+let backend = null;
+let initPromise = null;
+
+const post = (msg, transfer) => self.postMessage(msg, transfer || []);
+
+class AppError extends Error {
+  constructor(code, message) { super(message); this.code = code; }
+}
+
+// Bricht eine hängende Aufgabe nach einer Zeit ab (manche Grafiktreiber bleiben stehen).
+function withTimeout(promise, ms, code, message) {
+  let timer;
+  const limit = new Promise((_, reject) => { timer = setTimeout(() => reject(new AppError(code, message)), ms); });
+  return Promise.race([promise, limit]).finally(() => clearTimeout(timer));
+}
+
+// ---------- Float16 Helfer ----------
+const _f32 = new Float32Array(1);
+const _u32 = new Uint32Array(_f32.buffer);
+function f32ToF16Bits(v) {
+  _f32[0] = v;
+  const x = _u32[0];
+  const sign = (x >>> 16) & 0x8000;
+  const exp = ((x >>> 23) & 0xff) - 127 + 15;
+  let mant = x & 0x7fffff;
+  if (exp <= 0) {
+    if (exp < -10) return sign;
+    mant = (mant | 0x800000) >> (1 - exp);
+    return sign | ((mant + 0x1000) >> 13);
+  }
+  if (exp >= 31) return sign | 0x7c00;
+  return sign | (exp << 10) | ((mant + 0x1000) >> 13);
+}
+function f16BitsToF32(h) {
+  const s = h & 0x8000 ? -1 : 1;
+  const e = (h >> 10) & 0x1f;
+  const m = h & 0x3ff;
+  if (e === 0) return s * m * 5.960464477539063e-8;
+  if (e === 31) return m ? NaN : s * Infinity;
+  return s * Math.pow(2, e - 15) * (1 + m / 1024);
+}
+function toF16(arr) {
+  const out = new Uint16Array(arr.length);
+  for (let i = 0; i < arr.length; i++) out[i] = f32ToF16Bits(arr[i]);
+  return out;
+}
+
+// ---------- Bibliothek laden ----------
+async function loadOrt() {
+  if (ort) return ort;
+  try {
+    const url = new URL('../vendor/ort.webgpu.min.mjs', import.meta.url).href;
+    const mod = await import(url);
+    const env = mod.env || (mod.default && mod.default.env);
+    env.wasm.wasmPaths = new URL('../vendor/', import.meta.url).href;
+    env.wasm.proxy = false;
+    env.wasm.numThreads = self.crossOriginIsolated
+      ? Math.max(1, Math.min(4, (navigator.hardwareConcurrency || 2) - 1))
+      : 1;
+    env.logLevel = 'error';
+    ort = mod.InferenceSession ? mod : mod.default;
+    return ort;
+  } catch (e) {
+    throw new AppError('lib', 'Die KI-Bibliothek konnte nicht geladen werden: ' + (e && e.message));
+  }
+}
+
+// ---------- Modell laden (mit Cache) ----------
+async function getModelBuffer(key) {
+  const { url, approx } = MODELS[key];
+  let cache = null;
+  try { cache = await caches.open(CACHE_NAME); } catch (_) { /* z. B. privater Modus */ }
+
+  if (cache) {
+    try {
+      const hit = await cache.match(url);
+      if (hit) {
+        const buf = await hit.arrayBuffer();
+        if (buf.byteLength > 1e6) {
+          post({ type: 'progress', stage: 'download', loaded: buf.byteLength, total: buf.byteLength, cached: true });
+          return buf;
+        }
+        await cache.delete(url);
+      }
+    } catch (_) { /* Cache kaputt, neu laden */ }
+  }
+
+  const ctrl = new AbortController();
+  let stall = null;
+  const arm = () => { clearTimeout(stall); stall = setTimeout(() => ctrl.abort(), 45000); };
+  arm();
+  let res;
+  try {
+    res = await fetch(url, { mode: 'cors', signal: ctrl.signal });
+  } catch (e) {
+    clearTimeout(stall);
+    throw new AppError('download', 'Das Modell konnte nicht geladen werden.');
+  }
+  if (!res.ok) {
+    clearTimeout(stall);
+    throw new AppError('download', 'Das Modell konnte nicht geladen werden (HTTP ' + res.status + ').');
+  }
+  const total = Number(res.headers.get('content-length')) || approx;
+  const chunks = [];
+  let loaded = 0;
+  let lastPost = 0;
+  try {
+    if (res.body && res.body.getReader) {
+      const reader = res.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        arm();
+        chunks.push(value);
+        loaded += value.byteLength;
+        const now = performance.now();
+        if (now - lastPost > 80) {
+          lastPost = now;
+          post({ type: 'progress', stage: 'download', loaded, total: Math.max(total, loaded), cached: false });
+        }
+      }
+    } else {
+      const b = await res.arrayBuffer();
+      chunks.push(new Uint8Array(b));
+      loaded = b.byteLength;
+    }
+  } catch (e) {
+    throw new AppError('download', 'Der Download des Modells wurde unterbrochen.');
+  } finally {
+    clearTimeout(stall);
+  }
+  if (loaded < 1e6) throw new AppError('download', 'Das Modell wurde unvollständig geladen.');
+  post({ type: 'progress', stage: 'download', loaded, total: loaded, cached: false });
+
+  const blob = new Blob(chunks, { type: 'application/octet-stream' });
+  chunks.length = 0;
+  if (cache) {
+    try {
+      await cache.put(url, new Response(blob, { headers: { 'content-type': 'application/octet-stream' } }));
+    } catch (_) {
+      post({ type: 'notice', code: 'nocache' });
+    }
+  }
+  return await blob.arrayBuffer();
+}
+
+// ---------- Sitzung erstellen ----------
+async function detectPlans(force) {
+  let gpu = false;
+  let f16 = false;
+  try {
+    if (navigator.gpu) {
+      const adapter = await navigator.gpu.requestAdapter();
+      if (adapter) { gpu = true; f16 = adapter.features.has('shader-f16'); }
+    }
+  } catch (_) { /* kein WebGPU */ }
+  const plans = [];
+  if (gpu && force !== 'wasm') {
+    if (f16 && force !== 'fp32') plans.push({ ep: 'webgpu', key: 'fp16' });
+    plans.push({ ep: 'webgpu', key: 'fp32' });
+  }
+  plans.push({ ep: 'wasm', key: 'fp32' });
+  return plans;
+}
+
+function readMeta(s) {
+  inName = s.inputNames[0];
+  outName = s.outputNames[0];
+  inType = null;
+  try {
+    const m = s.inputMetadata;
+    const entry = Array.isArray(m) ? m[0] : m && m[inName];
+    if (entry && entry.type) inType = String(entry.type);
+  } catch (_) { /* unbekannt */ }
+}
+
+async function createSession(plan) {
+  const buf = await getModelBuffer(plan.key);
+  post({ type: 'progress', stage: 'init' });
+  const s = await ort.InferenceSession.create(new Uint8Array(buf), {
+    executionProviders: [plan.ep],
+    graphOptimizationLevel: 'all',
+  });
+  readMeta(s);
+  return s;
+}
+
+async function runRaw(input) {
+  const dims = [1, 3, SIZE, SIZE];
+  const tryTypes = inType === 'float16' ? ['float16'] : inType === 'float32' ? ['float32'] : ['float32', 'float16'];
+  let lastErr;
+  for (const t of tryTypes) {
+    try {
+      const tensor = t === 'float16'
+        ? new ort.Tensor('float16', toF16(input), dims)
+        : new ort.Tensor('float32', input, dims);
+      const out = await session.run({ [inName]: tensor });
+      inType = t;
+      return out[outName];
+    } catch (e) {
+      lastErr = e;
+      if (tryTypes.length === 1) break;
+    }
+  }
+  throw lastErr;
+}
+
+async function init(force) {
+  await loadOrt();
+  const plans = await detectPlans(force);
+  let lastErr = null;
+  for (const plan of plans) {
+    try {
+      session = await createSession(plan);
+      if (plan.ep === 'webgpu') {
+        // Aufwärmen: prüft, ob das Modell auf der Grafikkarte wirklich läuft, und baut die Shader vor.
+        const t = await withTimeout(runRaw(new Float32Array(3 * SIZE * SIZE)), 150000, 'init', 'Die Grafikkarte antwortet nicht.');
+        await withTimeout(t.getData(), 30000, 'init', 'Die Grafikkarte liefert keine Ergebnisse.');
+        if (t.dispose) t.dispose();
+      }
+      backend = plan.ep;
+      post({ type: 'ready', backend: plan.ep, precision: plan.key });
+      return;
+    } catch (e) {
+      lastErr = e;
+      try { if (session && session.release) session.release().catch(() => {}); } catch (_) { /* egal */ }
+      session = null;
+      if (e instanceof AppError && e.code === 'download') throw e; // Netzwerkproblem: nicht weiter probieren
+    }
+  }
+  throw new AppError('init', 'Die KI konnte auf diesem Gerät nicht gestartet werden. ' + (lastErr && lastErr.message ? '(' + lastErr.message + ')' : ''));
+}
+
+// ---------- Berechnung ----------
+async function infer(input) {
+  const gpu = backend === 'webgpu';
+  const t = gpu
+    ? await withTimeout(runRaw(input), 60000, 'stall', 'Die Grafikkarte antwortet nicht.')
+    : await runRaw(input);
+  let data = gpu
+    ? await withTimeout(t.getData(), 30000, 'stall', 'Die Grafikkarte liefert keine Ergebnisse.')
+    : await t.getData();
+  const n = data.length;
+  const side = Math.round(Math.sqrt(n));
+  if (side * side !== n) throw new AppError('infer', 'Unerwartete Ausgabe des Modells.');
+  const isBits = data instanceof Uint16Array && t.type === 'float16';
+  const get = isBits ? (i) => f16BitsToF32(data[i]) : (i) => data[i];
+
+  let min = Infinity;
+  let max = -Infinity;
+  const vals = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const v = get(i);
+    vals[i] = v;
+    if (v < min) min = v;
+    if (v > max) max = v;
+  }
+  const alreadyProb = min >= 0 && max <= 1.0001;
+  const out = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    const p = alreadyProb ? vals[i] : 1 / (1 + Math.exp(-vals[i]));
+    out[i] = Math.max(0, Math.min(255, Math.round(p * 255)));
+  }
+  if (t.dispose) t.dispose();
+  return { alpha: out, side };
+}
+
+function classify(e) {
+  if (e instanceof AppError) return { code: e.code, message: e.message };
+  const msg = String((e && e.message) || e);
+  if (/memory|alloc|out of|OOM|RangeError/i.test(msg)) return { code: 'oom', message: msg };
+  return { code: 'infer', message: msg };
+}
+
+let queue = Promise.resolve();
+
+self.onmessage = (ev) => {
+  const m = ev.data;
+  if (m.type === 'init') {
+    if (!initPromise) {
+      initPromise = init(m.force).catch((e) => {
+        initPromise = null;
+        const c = classify(e);
+        post({ type: 'error', code: c.code, message: c.message, fatal: true });
+      });
+    }
+  } else if (m.type === 'run') {
+    queue = queue.then(async () => {
+      try {
+        if (!session) throw new AppError('init', 'Die KI ist noch nicht bereit.');
+        const { alpha, side } = await infer(m.input);
+        post({ type: 'result', id: m.id, alpha, side, backend }, [alpha.buffer]);
+      } catch (e) {
+        const c = classify(e);
+        post({ type: 'error', id: m.id, code: c.code, message: c.message });
+      }
+    });
+  }
+};

@@ -1,0 +1,1011 @@
+// Hintergrund-Entferner – Oberfläche und Ablauf.
+// Alles läuft lokal. Die KI-Berechnung passiert im Web Worker (js/worker.js).
+
+const $ = (s, r = document) => r.querySelector(s);
+const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+
+const SIZE = 1024; // Eingabegröße der KI
+const IS_MOBILE = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+  (navigator.maxTouchPoints > 1 && /Mac/.test(navigator.platform));
+const MAX_PIXELS = IS_MOBILE ? 12e6 : 24e6;
+const MAX_SIDE = IS_MOBILE ? 6000 : 9000;
+const PREVIEW_SIDE = 2048;
+const MAX_FILE_BYTES = 80 * 1024 * 1024;
+const MAX_ITEMS = 12;
+const MEAN = [0.485, 0.456, 0.406];
+const STD = [0.229, 0.224, 0.225];
+
+// ---------- Elemente ----------
+const app = $('#app');
+const stage = $('#stage');
+const cOrig = $('#cOrig');
+const cGhost = $('#cGhost');
+const cResult = $('#cResult');
+const bgLayer = $('#bgLayer');
+const handle = $('#handle');
+const sheen = $('#sheen');
+const hint = $('#hint');
+const brushCursor = $('#brushCursor');
+const strip = $('#strip');
+const fileInput = $('#file');
+const drop = $('#drop');
+
+class UserError extends Error {
+  constructor(title, text, hint) { super(text); this.title = title; this.text = text; this.hint = hint || ''; }
+}
+
+// ---------- Kleine Helfer ----------
+let toastTimer = 0;
+function toast(msg, ms = 4600) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove('show'), ms);
+}
+const mb = (n) => Math.round(n / 1e6);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const nextFrame = () => new Promise((r) => requestAnimationFrame(() => r()));
+
+let viewToken = 0;
+function setView(name) {
+  const cur = app.dataset.view;
+  if (cur === name) return Promise.resolve();
+  const curEl = $('#view-' + cur);
+  const token = ++viewToken;
+  if (reduced.matches) { app.dataset.view = name; return Promise.resolve(); }
+  curEl.classList.add('leaving');
+  return new Promise((resolve) => {
+    setTimeout(() => {
+      curEl.classList.remove('leaving');
+      if (token === viewToken) app.dataset.view = name;
+      resolve();
+    }, 170);
+  });
+}
+
+// ---------- Fehlertexte ----------
+function explain(e) {
+  if (e instanceof UserError) return { title: e.title, text: e.text, hint: e.hint };
+  const code = e && e.code;
+  const raw = String((e && e.message) || e || '');
+  switch (code) {
+    case 'lib':
+      return { title: 'The AI could not start', text: 'Part of the page could not be loaded.', hint: 'Reload the page. If you uploaded the files to GitHub yourself, make sure the “vendor” folder is complete.' };
+    case 'download':
+      return { title: 'The AI model could not be loaded', text: 'The one-time download failed.', hint: 'Check your internet connection and try again. This is only needed on your first visit.' };
+    case 'init':
+      return { title: 'The AI does not run on this device', text: 'The model could not be started here.', hint: 'Try an up-to-date browser (Chrome, Edge, Safari or Firefox) or another device.' };
+    case 'oom':
+      return { title: 'Not enough memory', text: 'There is not enough memory for this image.', hint: 'Close other tabs or programs, or use a smaller image.' };
+    case 'worker':
+      return { title: 'Your browser is too old', text: 'This page needs modern browser features to run the AI.', hint: 'Update your browser or try Chrome, Edge, Safari or Firefox.' };
+    case 'timeout':
+      return { title: 'This is taking too long', text: 'The calculation did not respond.', hint: 'Try again, preferably with a smaller image.' };
+    default:
+      if (/memory|alloc|out of/i.test(raw)) return { title: 'Not enough memory', text: 'There is not enough memory for this image.', hint: 'Close other tabs or use a smaller image.' };
+      return { title: 'Something went wrong', text: 'The image could not be processed.', hint: 'Try again or use a different image.' };
+  }
+}
+const ENGINE_CODES = new Set(['lib', 'download', 'init', 'worker']);
+
+// ---------- KI-Motor (Worker) ----------
+let worker = null;
+let engineState = 'idle'; // idle | loading | ready | failed
+const engine = { forced: null, backend: null, precision: null, loaded: 0, total: 0, cached: false, stage: '', err: null, lastInferMs: 0, nocacheNoticed: false };
+let waiters = [];
+const pendingRuns = new Map();
+let runCounter = 0;
+
+function startEngine() {
+  if (engineState === 'loading' || engineState === 'ready') return;
+  engineState = 'loading';
+  Object.assign(engine, { loaded: 0, total: 0, cached: false, stage: '', err: null });
+  updateStatus();
+  try {
+    worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
+  } catch (e) {
+    failEngine({ code: 'worker', message: String(e) });
+    return;
+  }
+  worker.onmessage = onWorkerMessage;
+  worker.onerror = (ev) => failEngine({ code: 'worker', message: (ev && ev.message) || 'Worker error' });
+  const force = engine.forced || new URLSearchParams(location.search).get('force') || undefined;
+  worker.postMessage({ type: 'init', force });
+}
+
+function onWorkerMessage(ev) {
+  const m = ev.data;
+  if (m.type === 'progress') {
+    if (m.stage === 'download') {
+      engine.stage = 'download';
+      engine.loaded = m.loaded; engine.total = m.total; engine.cached = !!m.cached;
+    } else if (m.stage === 'init') {
+      engine.stage = 'init';
+    }
+    updateStatus();
+  } else if (m.type === 'ready') {
+    engineState = 'ready';
+    engine.backend = m.backend; engine.precision = m.precision; engine.stage = 'ready';
+    updateStatus(true);
+    const w = waiters; waiters = [];
+    w.forEach((x) => x.resolve());
+  } else if (m.type === 'notice') {
+    if (m.code === 'nocache' && !engine.nocacheNoticed) {
+      engine.nocacheNoticed = true;
+      toast('Note: The model could not be saved and will be downloaded again on your next visit.', 6500);
+    }
+  } else if (m.type === 'result') {
+    const p = pendingRuns.get(m.id);
+    if (p) { pendingRuns.delete(m.id); clearTimeout(p.timer); p.resolve(m); }
+  } else if (m.type === 'error') {
+    if (m.id != null) {
+      const p = pendingRuns.get(m.id);
+      if (p) { pendingRuns.delete(m.id); clearTimeout(p.timer); p.reject({ code: m.code, message: m.message }); }
+    } else if (m.fatal) {
+      failEngine({ code: m.code, message: m.message });
+    }
+  }
+}
+
+function failEngine(err) {
+  engineState = 'failed';
+  engine.err = err;
+  try { if (worker) worker.terminate(); } catch (_) { /* egal */ }
+  worker = null;
+  const w = waiters; waiters = [];
+  w.forEach((x) => x.reject(err));
+  pendingRuns.forEach((p) => { clearTimeout(p.timer); p.reject(err); });
+  pendingRuns.clear();
+  updateStatus();
+}
+
+function whenReady() {
+  if (engineState === 'ready') return Promise.resolve();
+  if (engineState === 'failed') return Promise.reject(engine.err);
+  return new Promise((resolve, reject) => {
+    waiters.push({ resolve, reject });
+    if (engineState === 'idle') startEngine();
+  });
+}
+
+function runInference(input) {
+  return new Promise((resolve, reject) => {
+    if (!worker || engineState !== 'ready') { reject({ code: 'init', message: 'The AI is not ready.' }); return; }
+    const id = ++runCounter;
+    const timer = setTimeout(() => {
+      if (pendingRuns.delete(id)) reject({ code: 'timeout', message: 'Timeout' });
+    }, (engine.backend === 'webgpu' ? 4 : 8) * 60 * 1000);
+    pendingRuns.set(id, { resolve, reject, timer });
+    worker.postMessage({ type: 'run', id, input }, [input.buffer]);
+  });
+}
+
+function updateStatus(pop) {
+  const el = $('#status');
+  const txt = $('#statusText');
+  let state = 'loading';
+  let text = 'Preparing AI …';
+  if (engineState === 'ready') {
+    state = 'ready';
+    text = engine.backend === 'webgpu' ? 'AI ready · WebGPU' : 'AI ready · Compatibility mode';
+  } else if (engineState === 'failed') {
+    state = 'error';
+    text = 'AI unavailable';
+  } else if (engineState === 'loading') {
+    if (engine.stage === 'download' && !engine.cached && engine.total) {
+      text = 'Loading AI · ' + Math.floor((engine.loaded / engine.total) * 100) + '%';
+    } else if (engine.stage === 'download' && engine.cached) {
+      text = 'Starting AI …';
+    } else if (engine.stage === 'init') {
+      text = 'Starting AI …';
+    }
+  } else if (engineState === 'idle' && saveDataMode) {
+    text = 'AI starts with your first image';
+  }
+  el.dataset.state = state;
+  txt.textContent = text;
+  if (pop && !reduced.matches) { el.classList.remove('pop'); void el.offsetWidth; el.classList.add('pop'); }
+}
+
+// ---------- Bilder ----------
+const items = [];
+let current = null;
+let itemCounter = 0;
+
+function validateFile(file) {
+  const okType = /^image\//.test(file.type) || /\.(jpe?g|png|webp|avif|gif|bmp|heic|heif|tiff?|svg)$/i.test(file.name);
+  if (!okType) {
+    throw new UserError('That is not an image', '“' + file.name + '” is not an image file.', 'Use a photo in JPG, PNG or WebP format.');
+  }
+  if (file.size > MAX_FILE_BYTES) {
+    throw new UserError('The file is too large', '“' + file.name + '” is over ' + Math.round(MAX_FILE_BYTES / 1048576) + ' MB.', 'Make the image smaller or save it as a JPG.');
+  }
+  if (file.size === 0) throw new UserError('The file is empty', '“' + file.name + '” contains no data.', 'Choose another file.');
+}
+
+async function decodeBitmap(file) {
+  let bmp = null;
+  try {
+    bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
+  } catch (_) {
+    try { bmp = await createImageBitmap(file); } catch (_) { bmp = null; }
+  }
+  if (!bmp) {
+    const url = URL.createObjectURL(file);
+    try {
+      const img = new Image();
+      img.decoding = 'async';
+      img.src = url;
+      await img.decode();
+      bmp = await createImageBitmap(img);
+    } catch (e) {
+      const heic = /heic|heif/i.test(file.type + file.name);
+      throw new UserError(
+        heic ? 'HEIC is not supported here' : 'The image cannot be read',
+        heic ? 'Your browser cannot open this iPhone format.' : '“' + file.name + '” is damaged or has an unknown format.',
+        heic ? 'Save the photo as a JPG or open the page in Safari.' : 'Use an image in JPG, PNG or WebP format.'
+      );
+    } finally { URL.revokeObjectURL(url); }
+  }
+  return bmp;
+}
+
+async function createItem(file) {
+  validateFile(file);
+  let bmp;
+  try {
+    bmp = await decodeBitmap(file);
+  } catch (e) {
+    if (e instanceof UserError) throw e;
+    throw new UserError('Not enough memory', 'The image could not be opened.', 'Close other tabs or use a smaller image.');
+  }
+  let w = bmp.width;
+  let h = bmp.height;
+  if (w < 2 || h < 2) { bmp.close(); throw new UserError('The image is too small', '“' + file.name + '” has almost no pixels.', 'Use a larger image.'); }
+
+  let downscaled = false;
+  const scale = Math.min(1, Math.sqrt(MAX_PIXELS / (w * h)), MAX_SIDE / Math.max(w, h));
+  if (scale < 1) {
+    const nw = Math.max(2, Math.round(w * scale));
+    const nh = Math.max(2, Math.round(h * scale));
+    try {
+      const c = document.createElement('canvas');
+      c.width = nw; c.height = nh;
+      const ctx = c.getContext('2d');
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(bmp, 0, 0, nw, nh);
+      bmp.close();
+      bmp = await createImageBitmap(c);
+      c.width = 0;
+      w = nw; h = nh; downscaled = true;
+    } catch (e) {
+      try { bmp.close(); } catch (_) { /* egal */ }
+      throw new UserError('The image is too large', 'It is too large for this device’s memory.', 'Make the image smaller and try again.');
+    }
+  }
+
+  const ps = Math.min(1, PREVIEW_SIDE / Math.max(w, h));
+  const pw = Math.max(2, Math.round(w * ps));
+  const ph = Math.max(2, Math.round(h * ps));
+  const preview = document.createElement('canvas');
+  preview.width = pw; preview.height = ph;
+  const pctx = preview.getContext('2d');
+  pctx.imageSmoothingQuality = 'high';
+  pctx.drawImage(bmp, 0, 0, pw, ph);
+  const mask = document.createElement('canvas');
+  mask.width = pw; mask.height = ph;
+
+  const item = {
+    id: ++itemCounter,
+    name: file.name || 'image',
+    bitmap: bmp, W: w, H: h, downscaled,
+    preview, mask, base: null, strokes: [],
+    status: 'queued', phase: 'prepare', thumb: makeThumb(preview),
+    prog: { target: 0, shown: 0 }, error: null, engineFail: false, removed: false, wasModelLoad: false,
+  };
+  return item;
+}
+
+function makeThumb(src) {
+  const s = 116;
+  const c = document.createElement('canvas');
+  c.width = s; c.height = s;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, s, s);
+  const side = Math.min(src.width, src.height);
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(src, (src.width - side) / 2, (src.height - side) / 2, side, side, 0, 0, s, s);
+  const url = c.toDataURL('image/jpeg', 0.75);
+  c.width = 0;
+  return url;
+}
+
+function freeItem(item) {
+  item.removed = true;
+  try { item.bitmap.close(); } catch (_) { /* egal */ }
+  item.preview.width = 0; item.mask.width = 0;
+  if (item.base) item.base.width = 0;
+  item.base = null; item.strokes = [];
+}
+
+async function addFiles(fileList) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  if (editing) exitEdit();
+  const room = MAX_ITEMS - items.length;
+  if (room <= 0) { toast('Maximum ' + MAX_ITEMS + ' images at a time. Remove one first.'); return; }
+  if (files.length > room) toast('Up to ' + MAX_ITEMS + ' images fit at a time. The first ' + room + ' will be processed.');
+  const added = [];
+  for (const f of files.slice(0, room)) {
+    try {
+      const it = await createItem(f);
+      items.push(it);
+      added.push(it);
+      if (it.downscaled) toast('Very large image: the result will be created at ' + it.W + ' × ' + it.H + ' pixels.', 6000);
+      if (added.length === 1) { current = it; showItem(it); }
+      renderStrip();
+    } catch (e) {
+      const x = explain(e);
+      toast(x.title + '. ' + x.hint, 6500);
+    }
+  }
+  if (added.length) {
+    if (engineState === 'idle') startEngine();
+    pump();
+  }
+}
+
+// ---------- Warteschlange ----------
+let pumping = false;
+async function pump() {
+  if (pumping) return;
+  pumping = true;
+  try {
+    for (;;) {
+      const next = items.find((i) => i.status === 'queued');
+      if (!next) break;
+      await processItem(next);
+    }
+  } finally { pumping = false; }
+}
+
+function buildInput(item) {
+  const c = document.createElement('canvas');
+  c.width = SIZE; c.height = SIZE;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, SIZE, SIZE);
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(item.preview, 0, 0, SIZE, SIZE);
+  const d = ctx.getImageData(0, 0, SIZE, SIZE).data;
+  c.width = 0;
+  const N = SIZE * SIZE;
+  const out = new Float32Array(3 * N);
+  for (let i = 0; i < N; i++) {
+    const j = i * 4;
+    out[i] = (d[j] / 255 - MEAN[0]) / STD[0];
+    out[N + i] = (d[j + 1] / 255 - MEAN[1]) / STD[1];
+    out[2 * N + i] = (d[j + 2] / 255 - MEAN[2]) / STD[2];
+  }
+  return out;
+}
+
+function applyMask(item, alpha, side) {
+  const small = document.createElement('canvas');
+  small.width = side; small.height = side;
+  const sctx = small.getContext('2d');
+  const img = sctx.createImageData(side, side);
+  const px = img.data;
+  // Leichte Kantenkorrektur: halbtransparente Randpixel werden etwas zurückgenommen,
+  // damit keine dunklen oder hellen Säume vom alten Hintergrund stehen bleiben.
+  const lut = new Uint8Array(256);
+  for (let v = 0; v < 256; v++) lut[v] = Math.round(255 * Math.pow(v / 255, 1.3));
+  for (let i = 0, n = side * side; i < n; i++) {
+    const j = i * 4;
+    px[j] = 255; px[j + 1] = 255; px[j + 2] = 255; px[j + 3] = lut[alpha[i]];
+  }
+  sctx.putImageData(img, 0, 0);
+  const mctx = item.mask.getContext('2d');
+  mctx.clearRect(0, 0, item.mask.width, item.mask.height);
+  mctx.imageSmoothingEnabled = true;
+  mctx.imageSmoothingQuality = 'high';
+  mctx.drawImage(small, 0, 0, item.mask.width, item.mask.height);
+  small.width = 0;
+}
+
+async function processItem(item) {
+  item.status = 'working';
+  item.phase = 'prepare';
+  item.error = null;
+  ensureTicker();
+  renderStrip();
+  if (current === item) renderWork(item);
+  try {
+    await nextFrame();
+    const input = buildInput(item);
+    if (item.removed) return;
+    if (engineState !== 'ready') {
+      item.phase = 'model';
+      item.wasModelLoad = true;
+      await whenReady();
+    }
+    if (item.removed) return;
+    item.phase = 'infer';
+    item.inferStart = performance.now();
+    const res = await runInference(input);
+    if (item.removed) return;
+    engine.lastInferMs = performance.now() - item.inferStart;
+    item.phase = 'finish';
+    await nextFrame();
+    applyMask(item, res.alpha, res.side);
+    item.status = 'done';
+    item.prog.target = 1;
+    if (current === item) {
+      await new Promise((r) => setTimeout(r, reduced.matches ? 0 : 260));
+      if (current === item && !item.removed) showItem(item, { reveal: true });
+    } else {
+      toast('Done: ' + item.name);
+    }
+  } catch (e) {
+    if (item.removed) return;
+    if (e && (e.code === 'stall' || e.code === 'timeout') && engine.backend === 'webgpu' && engine.forced !== 'wasm') {
+      // Die Grafikbeschleunigung hängt: automatisch in den Kompatibilitätsmodus wechseln und das Bild noch einmal rechnen.
+      pendingRuns.forEach((p) => clearTimeout(p.timer));
+      pendingRuns.clear();
+      try { if (worker) worker.terminate(); } catch (_) { /* egal */ }
+      worker = null;
+      engineState = 'idle';
+      engine.forced = 'wasm';
+      engine.backend = null;
+      item.status = 'queued';
+      item.phase = 'prepare';
+      item.wasModelLoad = false;
+      item.prog = { target: 0, shown: 0 };
+      toast('Graphics acceleration did not respond. Switching to compatibility mode.', 6500);
+      updateStatus();
+      return;
+    }
+    item.status = 'error';
+    item.error = explain(e);
+    item.engineFail = !!(e && ENGINE_CODES.has(e.code));
+    if (item.engineFail) {
+      // Alle weiteren wartenden Bilder bekommen denselben Fehler, statt es immer wieder neu zu versuchen.
+      items.forEach((o) => { if (o.status === 'queued') { o.status = 'error'; o.error = item.error; o.engineFail = true; } });
+    }
+    if (current === item) renderWork(item);
+  } finally {
+    renderStrip();
+  }
+}
+
+// ---------- progress (Arbeitsansicht) ----------
+let tickerOn = false;
+let lastTick = 0;
+function ensureTicker() {
+  if (tickerOn) return;
+  tickerOn = true;
+  lastTick = performance.now();
+  requestAnimationFrame(tick);
+}
+
+function targetFor(item) {
+  const modelFrac = () => {
+    if (engineState === 'ready') return 1;
+    if (engine.stage === 'init') return 0.98;
+    if (engine.total) return clamp(engine.loaded / engine.total, 0, 1) * 0.96;
+    return 0.02;
+  };
+  switch (item.phase) {
+    case 'prepare': return 0.04;
+    case 'model': return 0.05 + 0.55 * modelFrac();
+    case 'infer': {
+      const base = item.wasModelLoad ? 0.62 : 0.1;
+      const expected = engine.lastInferMs || (engine.backend === 'webgpu' ? 2500 : 30000);
+      const t = performance.now() - item.inferStart;
+      return base + (0.94 - base) * (1 - Math.exp(-t / (expected / 2.4)));
+    }
+    case 'finish': return 0.99;
+    default: return item.prog.target;
+  }
+}
+
+function tick(now) {
+  const dt = Math.min(0.1, (now - lastTick) / 1000);
+  lastTick = now;
+  let busy = false;
+  for (const it of items) {
+    if (it.status === 'working') {
+      busy = true;
+      it.prog.target = Math.max(it.prog.target, targetFor(it));
+    } else if (it.status === 'done') {
+      it.prog.target = 1;
+    }
+    const k = 1 - Math.exp(-dt * (reduced.matches ? 60 : 5));
+    it.prog.shown += (it.prog.target - it.prog.shown) * k;
+    if (it === current && app.dataset.view === 'work' && it.status !== 'error') paintProgress(it);
+  }
+  updateStatus();
+  if (busy || (current && current.status === 'working')) requestAnimationFrame(tick);
+  else tickerOn = false;
+}
+
+function paintProgress(item) {
+  const v = clamp(item.prog.shown, 0, 1);
+  $('#barFill').style.transform = 'scaleX(' + v.toFixed(4) + ')';
+  const pct = Math.min(100, Math.round(v * 100));
+  $('#workPct').textContent = pct + ' %';
+  $('#bar').setAttribute('aria-valuenow', String(pct));
+  let step = 'One moment …';
+  let note = '';
+  let info = '';
+  if (item.phase === 'prepare') step = 'Preparing image';
+  else if (item.phase === 'model') {
+    if (engine.cached) step = 'Loading AI from storage';
+    else if (engine.stage === 'init') step = 'Starting AI';
+    else step = 'Loading AI (first visit only)';
+    if (engine.stage === 'download' && !engine.cached && engine.total) note = mb(engine.loaded) + ' of ' + mb(engine.total) + ' MB';
+    info = engine.cached ? '' : 'This only happens once. Next time the AI is instantly ready and the page opens without waiting.';
+  } else if (item.phase === 'infer') {
+    step = 'The AI is finding the background';
+    if (engine.backend === 'wasm') info = 'Compatibility mode (no WebGPU): this takes about half a minute per image or longer.';
+  } else if (item.phase === 'finish') step = 'Final touches';
+  $('#workStep').textContent = step;
+  $('#workNote').textContent = note;
+  $('#workInfo').textContent = info;
+}
+
+function renderWork(item) {
+  const box = $('.work');
+  const wc = $('#workCanvas');
+  const maxS = 520;
+  const s = Math.min(1, maxS / Math.max(item.preview.width, item.preview.height));
+  wc.width = Math.max(1, Math.round(item.preview.width * s));
+  wc.height = Math.max(1, Math.round(item.preview.height * s));
+  wc.getContext('2d').drawImage(item.preview, 0, 0, wc.width, wc.height);
+  if (item.status === 'error') {
+    box.classList.add('failed');
+    $('#workTitle').textContent = item.error.title;
+    $('#workStep').textContent = item.error.text;
+    $('#workInfo').textContent = item.error.hint;
+    $('#workActions').hidden = false;
+  } else {
+    box.classList.remove('failed');
+    $('#workTitle').textContent = 'Removing the background';
+    $('#workActions').hidden = true;
+    paintProgress(item);
+  }
+}
+
+// ---------- Ansicht wechseln ----------
+function showItem(item, opts = {}) {
+  current = item;
+  if (item.status === 'done') {
+    setView('result');
+    mountResult(item, opts);
+  } else {
+    renderWork(item);
+    setView('work');
+    ensureTicker();
+  }
+  renderStrip();
+}
+
+// ---------- Leiste mit mehreren Bildern ----------
+function renderStrip() {
+  strip.textContent = '';
+  strip.hidden = items.length < 2;
+  if (items.length < 2) return;
+  for (const it of items) {
+    const wrap = document.createElement('div');
+    wrap.className = 'strip-item' + (it === current ? ' on' : '');
+    wrap.dataset.status = it.status;
+    const sel = document.createElement('button');
+    sel.type = 'button'; sel.className = 'sel';
+    sel.setAttribute('aria-label', it.name);
+    const img = document.createElement('img');
+    img.src = it.thumb; img.alt = '';
+    sel.appendChild(img);
+    sel.addEventListener('click', () => { if (editing) exitEdit(); showItem(it); });
+    const st = document.createElement('span');
+    st.className = 'st';
+    st.textContent = it.status === 'done' ? '✓' : it.status === 'error' ? '!' : it.status === 'queued' ? '…' : '';
+    const x = document.createElement('button');
+    x.type = 'button'; x.className = 'x'; x.textContent = '×';
+    x.setAttribute('aria-label', 'Remove image');
+    x.addEventListener('click', (e) => { e.stopPropagation(); removeItem(it); });
+    wrap.append(sel, st, x);
+    strip.appendChild(wrap);
+  }
+}
+
+function removeItem(item) {
+  const idx = items.indexOf(item);
+  if (idx < 0) return;
+  if (editing && current === item) exitEdit();
+  items.splice(idx, 1);
+  freeItem(item);
+  if (current === item) {
+    current = items[Math.min(idx, items.length - 1)] || null;
+    if (current) showItem(current);
+    else { renderStrip(); setView('idle'); }
+  }
+  renderStrip();
+}
+
+// ---------- Ergebnis anzeigen ----------
+let pValue = 0;
+let sweepRaf = 0;
+let bg = 'transparent';
+
+function setP(v) {
+  pValue = clamp(v, 0, 100);
+  stage.style.setProperty('--p', pValue + '%');
+  handle.setAttribute('aria-valuenow', String(Math.round(pValue)));
+  stage.dataset.l = pValue > 16 ? '1' : '0';
+  stage.dataset.r = pValue < 84 ? '1' : '0';
+}
+function cancelSweep() { cancelAnimationFrame(sweepRaf); }
+function sweep(from, to, dur, delay) {
+  cancelSweep();
+  if (reduced.matches) { setP(to); return; }
+  setP(from);
+  const t0 = performance.now() + delay;
+  const ease = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+  const step = (now) => {
+    if (now < t0) { sweepRaf = requestAnimationFrame(step); return; }
+    const t = Math.min(1, (now - t0) / dur);
+    setP(from + (to - from) * ease(t));
+    if (t < 1) sweepRaf = requestAnimationFrame(step);
+  };
+  sweepRaf = requestAnimationFrame(step);
+}
+
+function compose() {
+  const it = current;
+  if (!it || it.status !== 'done' || it.removed) return;
+  const ctx = cResult.getContext('2d');
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.clearRect(0, 0, cResult.width, cResult.height);
+  ctx.drawImage(it.preview, 0, 0);
+  ctx.globalCompositeOperation = 'destination-in';
+  ctx.drawImage(it.mask, 0, 0);
+  ctx.globalCompositeOperation = 'source-over';
+}
+let composeQueued = false;
+function scheduleCompose() {
+  if (composeQueued) return;
+  composeQueued = true;
+  requestAnimationFrame(() => { composeQueued = false; compose(); });
+}
+
+function mountResult(item, { reveal } = {}) {
+  const pw = item.preview.width;
+  const ph = item.preview.height;
+  for (const c of [cOrig, cGhost, cResult]) { c.width = pw; c.height = ph; }
+  cOrig.getContext('2d').drawImage(item.preview, 0, 0);
+  stage.style.setProperty('--ar', (pw / ph).toFixed(5));
+  stage.classList.remove('editing', 'hover');
+  compose();
+  applyBg();
+  updateUndo();
+  $('#toolbar').hidden = false;
+  $('#toolbarEdit').hidden = true;
+  editing = false;
+  stage.classList.toggle('no-anim', !reveal);
+  if (reveal && !reduced.matches) {
+    stage.style.animation = 'none';
+    void stage.offsetWidth;
+    stage.style.animation = '';
+    sheen.classList.remove('go'); void sheen.offsetWidth; sheen.classList.add('go');
+    hint.classList.remove('show'); void hint.offsetWidth; hint.classList.add('show');
+    sweep(100, 0, 1200, 420);
+  } else {
+    cancelSweep();
+    setP(0);
+  }
+}
+
+// ---------- Hintergrund ----------
+const SWATCHES = [
+  { id: 'transparent', label: 'Transparent' },
+  { id: '#ffffff', label: 'White' },
+  { id: '#1c1c1e', label: 'Black' },
+  { id: '#ffd60a', label: 'Yellow' },
+  { id: '#30d158', label: 'Green' },
+  { id: '#0a84ff', label: 'Blue' },
+  { id: '#bf5af2', label: 'Purple' },
+  { id: '#ff6482', label: 'Pink' },
+];
+function buildSwatches() {
+  const box = $('#swatches');
+  for (const s of SWATCHES) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'swatch' + (s.id === 'transparent' ? ' checker' : '');
+    b.setAttribute('role', 'radio');
+    b.setAttribute('aria-label', s.label);
+    b.setAttribute('aria-checked', s.id === bg ? 'true' : 'false');
+    b.dataset.bg = s.id;
+    if (s.id !== 'transparent') b.style.background = s.id;
+    b.addEventListener('click', () => setBg(s.id));
+    box.appendChild(b);
+  }
+  const custom = document.createElement('span');
+  custom.className = 'swatch custom';
+  custom.setAttribute('role', 'radio');
+  custom.setAttribute('aria-checked', 'false');
+  custom.setAttribute('aria-label', 'Custom color');
+  custom.dataset.bg = 'custom';
+  const inp = document.createElement('input');
+  inp.type = 'color'; inp.value = '#ff9f0a';
+  inp.setAttribute('aria-label', 'Choose custom color');
+  inp.addEventListener('input', () => { custom.style.background = inp.value; setBg(inp.value, true); });
+  custom.appendChild(inp);
+  box.appendChild(custom);
+}
+function setBg(v, fromCustom) {
+  bg = v;
+  document.querySelectorAll('#swatches .swatch').forEach((s) => {
+    const on = fromCustom ? s.dataset.bg === 'custom' : s.dataset.bg === v;
+    s.setAttribute('aria-checked', on ? 'true' : 'false');
+  });
+  applyBg();
+}
+function applyBg() {
+  if (bg === 'transparent') {
+    bgLayer.classList.add('checker');
+    bgLayer.style.backgroundColor = '';
+  } else {
+    bgLayer.classList.remove('checker');
+    bgLayer.style.backgroundColor = bg;
+  }
+}
+
+// ---------- Vergleichsregler ----------
+let dragging = false;
+function pFromEvent(e) {
+  const r = stage.getBoundingClientRect();
+  return ((e.clientX - r.left) / r.width) * 100;
+}
+
+// ---------- Nachbessern (Pinsel) ----------
+let editing = false;
+let tool = 'erase';
+let brushCss = 40;
+let stroking = false;
+
+function updateUndo() { $('#btnUndo').disabled = !(current && current.strokes.length); }
+
+function enterEdit() {
+  if (!current || current.status !== 'done') return;
+  editing = true;
+  cancelSweep();
+  setP(0);
+  hint.classList.remove('show');
+  cGhost.getContext('2d').drawImage(current.preview, 0, 0);
+  stage.classList.add('editing');
+  $('#toolbar').hidden = true;
+  $('#toolbarEdit').hidden = false;
+  sizeCursor();
+  updateUndo();
+}
+function exitEdit() {
+  editing = false;
+  stroking = false;
+  stage.classList.remove('editing', 'hover');
+  $('#toolbar').hidden = false;
+  $('#toolbarEdit').hidden = true;
+}
+function sizeCursor() {
+  brushCursor.style.width = brushCursor.style.height = brushCss + 'px';
+  brushCursor.classList.toggle('restore', tool === 'restore');
+}
+function moveCursor(e) {
+  const r = stage.getBoundingClientRect();
+  brushCursor.style.transform = 'translate3d(' + (e.clientX - r.left - brushCss / 2) + 'px,' + (e.clientY - r.top - brushCss / 2) + 'px,0)';
+}
+function paintSeg(ctx, s, a, b) {
+  ctx.save();
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  ctx.lineWidth = s.r * 2;
+  ctx.globalCompositeOperation = s.mode === 'erase' ? 'destination-out' : 'source-over';
+  ctx.strokeStyle = '#fff'; ctx.fillStyle = '#fff';
+  ctx.beginPath();
+  if (!b) { ctx.arc(a[0], a[1], s.r, 0, Math.PI * 2); ctx.fill(); }
+  else { ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke(); }
+  ctx.restore();
+}
+function replay(item) {
+  const ctx = item.mask.getContext('2d');
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.clearRect(0, 0, item.mask.width, item.mask.height);
+  ctx.drawImage(item.base, 0, 0);
+  for (const s of item.strokes) {
+    if (s.pts.length === 1) paintSeg(ctx, s, s.pts[0], null);
+    for (let i = 1; i < s.pts.length; i++) paintSeg(ctx, s, s.pts[i - 1], s.pts[i]);
+  }
+}
+function maskPoint(e) {
+  const r = stage.getBoundingClientRect();
+  return { x: ((e.clientX - r.left) / r.width) * current.mask.width, y: ((e.clientY - r.top) / r.height) * current.mask.height, k: current.mask.width / r.width };
+}
+function startStroke(e) {
+  const it = current;
+  if (!it.base) {
+    it.base = document.createElement('canvas');
+    it.base.width = it.mask.width; it.base.height = it.mask.height;
+    it.base.getContext('2d').drawImage(it.mask, 0, 0);
+  }
+  const p = maskPoint(e);
+  const s = { mode: tool, r: Math.max(0.8, (brushCss / 2) * p.k), pts: [[p.x, p.y]] };
+  it.strokes.push(s);
+  paintSeg(it.mask.getContext('2d'), s, s.pts[0], null);
+  stroking = true;
+  stage.setPointerCapture(e.pointerId);
+  scheduleCompose();
+  updateUndo();
+}
+function moveStroke(e) {
+  const it = current;
+  const s = it.strokes[it.strokes.length - 1];
+  const list = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
+  const ctx = it.mask.getContext('2d');
+  for (const ev of list.length ? list : [e]) {
+    const p = maskPoint(ev);
+    const prev = s.pts[s.pts.length - 1];
+    if (Math.abs(prev[0] - p.x) < 0.3 && Math.abs(prev[1] - p.y) < 0.3) continue;
+    s.pts.push([p.x, p.y]);
+    paintSeg(ctx, s, prev, [p.x, p.y]);
+  }
+  scheduleCompose();
+}
+function undo() {
+  const it = current;
+  if (!it || !it.strokes.length) return;
+  it.strokes.pop();
+  replay(it);
+  compose();
+  updateUndo();
+}
+
+stage.addEventListener('pointerdown', (e) => {
+  if (!current || current.status !== 'done') return;
+  if (e.button !== undefined && e.button > 0) return;
+  if (editing) { e.preventDefault(); moveCursor(e); stage.classList.add('hover'); startStroke(e); return; }
+  dragging = true;
+  cancelSweep();
+  hint.classList.remove('show');
+  stage.setPointerCapture(e.pointerId);
+  setP(pFromEvent(e));
+});
+stage.addEventListener('pointermove', (e) => {
+  if (editing) {
+    moveCursor(e);
+    if (e.pointerType !== 'touch') stage.classList.add('hover');
+    if (stroking) moveStroke(e);
+    return;
+  }
+  if (dragging) setP(pFromEvent(e));
+});
+const endPointer = () => { dragging = false; stroking = false; };
+stage.addEventListener('pointerup', endPointer);
+stage.addEventListener('pointercancel', endPointer);
+stage.addEventListener('pointerleave', () => stage.classList.remove('hover'));
+stage.addEventListener('pointerenter', () => { if (editing) stage.classList.add('hover'); });
+
+handle.addEventListener('keydown', (e) => {
+  const step = e.shiftKey ? 10 : 3;
+  if (e.key === 'ArrowLeft') { setP(pValue - step); e.preventDefault(); }
+  else if (e.key === 'ArrowRight') { setP(pValue + step); e.preventDefault(); }
+  else if (e.key === 'Home') { setP(0); e.preventDefault(); }
+  else if (e.key === 'End') { setP(100); e.preventDefault(); }
+  cancelSweep();
+});
+
+// ---------- Herunterladen ----------
+async function download() {
+  const it = current;
+  if (!it || it.status !== 'done') return;
+  const btn = $('#btnDownload');
+  const label = $('#dlLabel');
+  btn.disabled = true;
+  label.textContent = 'Wird erstellt …';
+  let c = null;
+  try {
+    await nextFrame();
+    c = document.createElement('canvas');
+    c.width = it.W; c.height = it.H;
+    const ctx = c.getContext('2d');
+    if (!ctx) throw new Error('canvas');
+    ctx.drawImage(it.bitmap, 0, 0);
+    ctx.globalCompositeOperation = 'destination-in';
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(it.mask, 0, 0, it.W, it.H);
+    if (bg !== 'transparent') {
+      ctx.globalCompositeOperation = 'destination-over';
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, it.W, it.H);
+    }
+    const blob = await new Promise((r) => c.toBlob(r, 'image/png'));
+    if (!blob) throw new Error('blob');
+    let base = it.name.replace(/\.[^.]+$/, '').replace(/[^\p{L}\p{N} ._-]+/gu, '').trim() || 'image';
+    const a = document.createElement('a');
+    const url = URL.createObjectURL(blob);
+    a.href = url;
+    a.download = base + '-no-background.png';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  } catch (e) {
+    toast('The image could not be saved. It is probably too large for this device’s memory.', 6500);
+  } finally {
+    if (c) c.width = 0;
+    btn.disabled = false;
+    label.textContent = 'Herunterladen';
+  }
+}
+
+// ---------- Ereignisse ----------
+$('#pick').addEventListener('click', (e) => { e.stopPropagation(); fileInput.click(); });
+drop.addEventListener('click', () => fileInput.click());
+drop.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fileInput.click(); } });
+fileInput.addEventListener('change', () => { const f = Array.from(fileInput.files || []); fileInput.value = ''; addFiles(f); });
+$('#btnAdd').addEventListener('click', () => fileInput.click());
+$('#btnDownload').addEventListener('click', download);
+$('#btnEdit').addEventListener('click', enterEdit);
+$('#btnDone').addEventListener('click', () => { exitEdit(); compose(); });
+$('#btnUndo').addEventListener('click', undo);
+$('#brushSize').addEventListener('input', (e) => { brushCss = Number(e.target.value); sizeCursor(); });
+document.querySelectorAll('.seg button').forEach((b) => b.addEventListener('click', () => {
+  tool = b.dataset.tool;
+  document.querySelectorAll('.seg button').forEach((x) => { const on = x === b; x.classList.toggle('on', on); x.setAttribute('aria-checked', on ? 'true' : 'false'); });
+  sizeCursor();
+}));
+
+$('#retry').addEventListener('click', () => {
+  const it = current;
+  if (!it) return;
+  if (engineState === 'failed') { engineState = 'idle'; }
+  items.forEach((o) => { if (o.status === 'error' && (o === it || o.engineFail)) { o.status = 'queued'; o.error = null; o.prog = { target: 0, shown: 0 }; o.wasModelLoad = false; } });
+  renderWork(it);
+  if (engineState === 'idle') startEngine();
+  ensureTicker();
+  renderStrip();
+  pump();
+});
+$('#workBack').addEventListener('click', () => { if (current) removeItem(current); else setView('idle'); });
+
+let dragDepth = 0;
+const hasFiles = (e) => e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files');
+window.addEventListener('dragenter', (e) => { if (!hasFiles(e)) return; e.preventDefault(); dragDepth++; drop.classList.add('over'); });
+window.addEventListener('dragover', (e) => { if (!hasFiles(e)) return; e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; });
+window.addEventListener('dragleave', (e) => { if (!hasFiles(e)) return; dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) drop.classList.remove('over'); });
+window.addEventListener('drop', (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  dragDepth = 0; drop.classList.remove('over');
+  addFiles(e.dataTransfer.files);
+});
+window.addEventListener('paste', (e) => {
+  const files = Array.from((e.clipboardData && e.clipboardData.files) || []).filter((f) => /^image\//.test(f.type));
+  if (files.length) { e.preventDefault(); addFiles(files); }
+});
+window.addEventListener('keydown', (e) => {
+  if (editing && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); undo(); }
+  else if (editing && e.key === 'Escape') { exitEdit(); compose(); }
+});
+
+// ---------- Start ----------
+const saveDataMode = !!(navigator.connection && navigator.connection.saveData);
+buildSwatches();
+applyBg();
+setP(0);
+updateStatus();
+if (!saveDataMode) setTimeout(startEngine, 350);
+try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (_) { /* egal */ }
+
+// Für automatische Tests
+window.__bg = { items, get engineState() { return engineState; }, engine };
