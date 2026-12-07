@@ -411,3 +411,12 @@ button.status[aria-expanded="true"] .chev { transform: rotate(180deg); }
 @media (prefers-color-scheme: dark) { .mm-badge { color: #4ade80; } }
 .mm-warn { color: var(--danger); }
 @media (max-width: 680px) { button.status { font-size: 12px; padding: 6px 10px; } #statusText { max-width: calc(100vw - 130px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } }
+
+/* ---------- Handy-Sparmodus: kein Dauer-Glühen, keine Unschärfe-Filter (ruckelt sonst auf Chromium-Handys) ---------- */
+@media (pointer: coarse) {
+  .aurora i { animation: none !important; will-change: auto; }
+  .status, .top, .card, .tag, .knob, .hint, .calc-badge, .toolbar, .modelmenu, [class*="toolbar"] {
+    -webkit-backdrop-filter: none !important; backdrop-filter: none !important;
+  }
+  .status, .card, .toolbar { background: var(--surface-solid); }
+}

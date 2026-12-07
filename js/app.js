@@ -10,7 +10,8 @@ const IS_MOBILE = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) ||
   (navigator.maxTouchPoints > 1 && /Mac/.test(navigator.platform));
 const MAX_PIXELS = IS_MOBILE ? 12e6 : 24e6;
 const MAX_SIDE = IS_MOBILE ? 6000 : 9000;
-const PREVIEW_SIDE = 2048;
+// Auf Handys kleinere Vorschau: schneller beim Zoomen und Malen (der Download nutzt weiter das Original)
+const PREVIEW_SIDE = matchMedia("(pointer: coarse)").matches ? 1400 : 2048;
 const MAX_FILE_BYTES = 80 * 1024 * 1024;
 const MAX_ITEMS = 12;
 
@@ -133,7 +134,7 @@ function startEngine() {
   Object.assign(engine, { loaded: 0, total: 0, cached: false, stage: '', err: null });
   updateStatus();
   try {
-    worker = new Worker(new URL('./worker.js?v=23', import.meta.url), { type: 'module' });
+    worker = new Worker(new URL('./worker.js?v=24', import.meta.url), { type: 'module' });
   } catch (e) {
     failEngine({ code: 'worker', message: String(e) });
     return;
