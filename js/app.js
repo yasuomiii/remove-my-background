@@ -13,7 +13,7 @@ const PREVIEW_SIDE = 2048;
 const MAX_FILE_BYTES = 80 * 1024 * 1024;
 const MAX_ITEMS = 12;
 const MEAN = [0.485, 0.456, 0.406];
-const STD = [0.229, 0.224, 0.225];
+const STD = [1, 1, 1]; // IS-Net: nur Mittelwert abziehen
 
 // ---------- Elemente ----------
 const app = $('#app');

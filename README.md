@@ -25,15 +25,15 @@ Images are never uploaded. There is no server and there are no API costs.
 
 ## How it works
 
-- Model: BiRefNet Lite (ONNX, MIT license) from `onnx-community/BiRefNet_lite-ONNX`.
-- On the **first visit** the model is downloaded once (about 115 MB with WebGPU, about 224 MB without) and stored in the browser. After that the page opens instantly.
+- Model: IS-Net general use (ONNX, Apache-2.0 license), taken from the `rembg` project. It is stored in the `models` folder in four parts (GitHub allows at most 100 MB per file) and put back together in the browser.
+- On the **first visit** the model is downloaded once (about 179 MB) and stored in the browser. After that the page opens instantly.
 - Runtime: ONNX Runtime Web (MIT license), included in the `vendor` folder.
 - WebGPU is fast. Without WebGPU the page switches automatically to a slower compatibility mode.
 - The heavy computation runs in a Web Worker so the page stays smooth.
-- Only the model is fetched from `huggingface.co`. Your images stay on your device.
+- Nothing is fetched from other servers. Your images stay on your device.
 
 ## Notes
 
 - Very large images are scaled down to at most 24 megapixels (12 on phones) so memory is enough.
 - The result is saved as a PNG with transparency at the full resolution of the (possibly scaled-down) image.
-- Licenses: see `vendor/LICENSE-onnxruntime-web.txt`. The model is under the MIT license.
+- Licenses: see `vendor/LICENSE-onnxruntime-web.txt`. The model is under the Apache-2.0 license.

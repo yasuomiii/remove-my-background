@@ -1,13 +1,15 @@
-// Web Worker: lädt das KI-Modell (BiRefNet Lite, ONNX) und rechnet die Maske aus.
+// Web Worker: lädt das KI-Modell (IS-Net, ONNX) und rechnet die Maske aus.
 // Alles läuft lokal im Browser. Bilder werden nirgendwohin gesendet.
 
 const SIZE = 1024; // Eingabegröße des Modells
-const CACHE_NAME = 'hintergrund-entferner-modell-v1';
-const MODEL_BASE = 'https://huggingface.co/onnx-community/BiRefNet_lite-ONNX/resolve/main/onnx/';
+const CACHE_NAME = 'hintergrund-entferner-modell-isnet-v1';
+// Modell: IS-Net (general use, Apache-2.0). Es liegt in Teilen im Repository (models/), weil GitHub max. 100 MB pro Datei erlaubt.
 const MODELS = {
-  // Das Modell liegt in Teilen im Repository (models/), weil GitHub max. 100 MB pro Datei erlaubt. Ist die Datei nicht erreichbar, wird Hugging Face genutzt.
-  fp16: { url: MODEL_BASE + 'model_fp16.onnx', localParts: [0, 1, 2, 3].map((i) => new URL('../models/model_fp16.onnx.part0' + i, import.meta.url).href), approx: 115e6 },
-  fp32: { url: MODEL_BASE + 'model.onnx', approx: 224e6 },
+  fp32: {
+    url: 'https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-general-use.onnx',
+    localParts: [0, 1, 2, 3].map((i) => new URL('../models/isnet-general-use.onnx.part0' + i, import.meta.url).href),
+    approx: 178.6e6,
+  },
 };
 
 let ort = null;
@@ -202,10 +204,7 @@ async function detectPlans(force) {
     }
   } catch (_) { /* kein WebGPU */ }
   const plans = [];
-  if (gpu && force !== 'wasm') {
-    if (f16 && force !== 'fp32') plans.push({ ep: 'webgpu', key: 'fp16' });
-    plans.push({ ep: 'webgpu', key: 'fp32' });
-  }
+  if (gpu && force !== 'wasm') plans.push({ ep: 'webgpu', key: 'fp32' });
   plans.push({ ep: 'wasm', key: 'fp32' });
   return plans;
 }
@@ -241,7 +240,7 @@ async function runRaw(input) {
       const tensor = t === 'float16'
         ? new ort.Tensor('float16', toF16(input), dims)
         : new ort.Tensor('float32', input, dims);
-      const out = await session.run({ [inName]: tensor });
+      const out = await session.run({ [inName]: tensor }, [outName]);
       inType = t;
       return out[outName];
     } catch (e) {
