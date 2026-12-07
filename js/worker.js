@@ -277,10 +277,25 @@ async function infer(input) {
   }
   const out = new Uint8Array(n);
   if (min >= 0 && max <= 1.0001) {
-    // Wie bei rembg: Ausgabe auf 0..1 strecken. Schwächere Modelle (oder der CPU-Modus) liefern sonst blasse, nicht gesättigte Masken.
-    const range = max - min;
+    // Ausgabe auf 0..1 strecken. Schwächere Modelle (oder der CPU-Modus) liefern sonst blasse, nicht gesättigte Masken.
+    // Perzentile statt Min/Max: einzelne Ausreißer-Pixel dürfen die Streckung nicht verhindern.
+    const BINS = 1024;
+    const hist = new Uint32Array(BINS);
+    const span = max - min || 1;
+    for (let i = 0; i < n; i++) hist[Math.min(BINS - 1, ((data[i] - min) / span * BINS) | 0)]++;
+    const cut = n * 0.003;
+    let acc = 0, loBin = 0, hiBin = BINS - 1;
+    for (let b = 0; b < BINS; b++) { acc += hist[b]; if (acc > cut) { loBin = b; break; } }
+    acc = 0;
+    for (let b = BINS - 1; b >= 0; b--) { acc += hist[b]; if (acc > cut) { hiBin = b; break; } }
+    const lo = min + span * loBin / BINS;
+    const hi = min + span * (hiBin + 1) / BINS;
+    const range = hi - lo;
     const scale = range > 0.05 ? 255 / range : 255;
-    for (let i = 0; i < n; i++) out[i] = Math.round((data[i] - min) * scale);
+    for (let i = 0; i < n; i++) {
+      const v = (data[i] - lo) * scale;
+      out[i] = v <= 0 ? 0 : v >= 255 ? 255 : Math.round(v);
+    }
   } else {
     for (let i = 0; i < n; i++) out[i] = Math.round(255 / (1 + Math.exp(-data[i])));
   }
