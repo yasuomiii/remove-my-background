@@ -135,7 +135,7 @@ function startEngine() {
   Object.assign(engine, { loaded: 0, total: 0, cached: false, stage: '', err: null });
   updateStatus();
   try {
-    worker = new Worker(new URL('./worker.js?v=28', import.meta.url), { type: 'module' });
+    worker = new Worker(new URL('./worker.js?v=29', import.meta.url), { type: 'module' });
   } catch (e) {
     failEngine({ code: 'worker', message: String(e) });
     return;
@@ -781,6 +781,8 @@ function mountResult(item, { reveal } = {}) {
   cOrig.getContext('2d').drawImage(item.preview, 0, 0);
   stage.style.setProperty('--ar', (pw / ph).toFixed(5));
   stage.classList.remove('editing', 'hover');
+  $('#ghostBtn').hidden = true;
+  resetZoom();
   compose();
   applyBg();
   updateUndo();
@@ -835,8 +837,11 @@ function buildSwatches() {
   const inp = document.createElement('input');
   inp.type = 'color'; inp.value = '#ff9f0a';
   inp.setAttribute('aria-label', 'Choose custom color');
-  inp.addEventListener('input', () => { custom.style.background = inp.value; setBg(inp.value, true); });
+  const pickColor = () => { custom.style.background = inp.value; setBg(inp.value, true); };
+  inp.addEventListener('input', pickColor);
+  inp.addEventListener('change', pickColor);
   custom.appendChild(inp);
+  custom.addEventListener('click', (ev) => { if (ev.target !== inp) { try { inp.showPicker(); } catch (_) { inp.click(); } } });
   box.appendChild(custom);
 }
 function setBg(v, fromCustom) {
@@ -889,6 +894,9 @@ function applyZoom() {
   stage.style.scale = z ? String(zoom) : '';
   stage.style.setProperty('--z', String(zoom));
   $('#zoomReset').textContent = Math.round(zoom * 100) + '%';
+  const chip = $('#zoomChip');
+  chip.hidden = !z || editing;
+  chip.textContent = Math.round(zoom * 100) + '% · Reset';
   sizeCursor();
 }
 function resetZoom() { zoom = 1; panX = 0; panY = 0; applyZoom(); }
@@ -906,6 +914,14 @@ function panBy(dx, dy) { panX += dx; panY += dy; applyZoom(); }
 
 function updateUndo() { $('#btnUndo').disabled = !(current && current.strokes.length); }
 
+let showGhost = lsGet('bgr.ghost', true) !== false;
+function applyGhost() {
+  stage.classList.toggle('noghost', !showGhost);
+  $('#ghostBtn').setAttribute('aria-pressed', showGhost ? 'true' : 'false');
+}
+$('#ghostBtn').addEventListener('click', () => { showGhost = !showGhost; lsSet('bgr.ghost', showGhost); applyGhost(); });
+$('#zoomChip').addEventListener('click', resetZoom);
+
 function enterEdit() {
   if (!current || current.status !== 'done') return;
   editing = true;
@@ -914,6 +930,9 @@ function enterEdit() {
   hint.classList.remove('show');
   cGhost.getContext('2d').drawImage(current.preview, 0, 0);
   stage.classList.add('editing');
+  applyGhost();
+  $('#ghostBtn').hidden = false;
+  $('#zoomChip').hidden = true;
   document.body.classList.add('is-editing');
   $('#toolbar').hidden = true;
   $('#toolbarEdit').hidden = false;
@@ -924,6 +943,7 @@ function enterEdit() {
 function exitEdit() {
   editing = false;
   cancelPending();
+  $('#ghostBtn').hidden = true;
   resetZoom();
   document.body.classList.remove('is-editing');
   stage.classList.remove('editing', 'hover', 'move', 'panning');
@@ -1189,6 +1209,14 @@ stage.addEventListener('pointerdown', (e) => {
     return;
   }
   if (e.button !== undefined && e.button > 0) return;
+  ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (e.pointerType === 'touch' && ptrs.size >= 2) { dragging = false; panning = null; gesture = gestureState(); return; }
+  if (zoom > 1.001) {
+    panning = { id: e.pointerId, x: e.clientX, y: e.clientY };
+    stage.classList.add('panning');
+    stage.setPointerCapture(e.pointerId);
+    return;
+  }
   dragging = true;
   cancelSweep();
   hint.classList.remove('show');
@@ -1196,20 +1224,20 @@ stage.addEventListener('pointerdown', (e) => {
   setP(pFromEvent(e));
 });
 stage.addEventListener('pointermove', (e) => {
+  if (ptrs.has(e.pointerId)) ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (gesture && ptrs.size >= 2) {
+    const g = gestureState();
+    panBy(g.cx - gesture.cx, g.cy - gesture.cy);
+    zoomAt(g.cx, g.cy, zoom * (g.d / gesture.d));
+    gesture = g;
+    return;
+  }
+  if (panning && panning.id === e.pointerId) {
+    panBy(e.clientX - panning.x, e.clientY - panning.y);
+    panning.x = e.clientX; panning.y = e.clientY;
+    return;
+  }
   if (editing) {
-    if (ptrs.has(e.pointerId)) ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (gesture && ptrs.size >= 2) {
-      const g = gestureState();
-      panBy(g.cx - gesture.cx, g.cy - gesture.cy);
-      zoomAt(g.cx, g.cy, zoom * (g.d / gesture.d));
-      gesture = g;
-      return;
-    }
-    if (panning && panning.id === e.pointerId) {
-      panBy(e.clientX - panning.x, e.clientY - panning.y);
-      panning.x = e.clientX; panning.y = e.clientY;
-      return;
-    }
     moveCursor(e);
     if (e.pointerType !== 'touch') stage.classList.add('hover');
     if (stroking) moveStroke(e);
@@ -1231,8 +1259,12 @@ stage.addEventListener('pointerup', endPointer);
 stage.addEventListener('pointercancel', endPointer);
 stage.addEventListener('pointerleave', () => stage.classList.remove('hover'));
 stage.addEventListener('pointerenter', () => { if (editing) stage.classList.add('hover'); });
+stage.addEventListener('dblclick', (e) => {
+  if (editing) return;
+  if (zoom > 1.001) resetZoom(); else zoomAt(e.clientX, e.clientY, 2.5);
+});
 stage.addEventListener('wheel', (e) => {
-  if (!editing) return;
+  if (!current || current.status !== 'done') return;
   e.preventDefault();
   zoomAt(e.clientX, e.clientY, zoom * Math.exp(-e.deltaY * (e.deltaMode === 1 ? 0.05 : 0.0015)));
 }, { passive: false });
@@ -1248,7 +1280,7 @@ window.addEventListener('keydown', (e) => {
 window.addEventListener('keyup', (e) => {
   if (e.code === 'Space' && spaceDown) { spaceDown = false; stage.classList.remove('move'); }
 });
-window.addEventListener('resize', () => { if (editing) applyZoom(); });
+window.addEventListener('resize', () => { if (zoom > 1.001) applyZoom(); });
 
 handle.addEventListener('keydown', (e) => {
   const step = e.shiftKey ? 10 : 3;

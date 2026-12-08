@@ -8,7 +8,7 @@
   <meta name="theme-color" content="#f5f5f7" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="css/style.css?v=28">
+  <link rel="stylesheet" href="css/style.css?v=29">
 </head>
 <body>
   <div class="aurora" aria-hidden="true"><i></i><i></i><i></i></div>
@@ -97,6 +97,11 @@
             <div class="calc-badge" id="calcBadge" hidden><span class="spin"></span>Calculating …</div>
             <div class="hint" id="hint">Drag to compare</div>
           </div>
+          <button class="overlay-btn ghostbtn" id="ghostBtn" type="button" aria-pressed="true" title="Show the removed background faintly while you edit" hidden>
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>
+            <span>Original</span>
+          </button>
+          <button class="overlay-btn zoomchip" id="zoomChip" type="button" title="Back to full view" hidden>100% · Reset</button>
         </div>
 
         <!-- Werkzeugleiste: normal -->
@@ -157,6 +162,6 @@
   <input type="file" id="file" accept="image/*" multiple hidden>
 
   <noscript><p class="noscript">This page needs JavaScript to run the AI in your browser.</p></noscript>
-  <script type="module" src="js/app.js?v=28"></script>
+  <script type="module" src="js/app.js?v=29"></script>
 </body>
 </html>
