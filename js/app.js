@@ -108,12 +108,12 @@ const MODEL_LIST = [
 ];
 const lsGet = (k, d) => { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (_) { return d; } };
 const lsSet = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (_) { /* privater Modus */ } };
-const modelState = () => lsGet('bgr.models', {});
+const modelState = () => lsGet('bgr.models2', {});
 function markModel(id, st) {
   if (!id) return;
   const m = modelState();
   if (st) m[id] = st; else delete m[id];
-  lsSet('bgr.models', m);
+  lsSet('bgr.models2', m);
 }
 const weakDevice = () => !navigator.gpu && (/Mobi|Android|iPhone|iPad/i.test(navigator.userAgent) || (navigator.deviceMemory && navigator.deviceMemory < 4));
 // Empfohlen: das beste Modell, das auf diesem Gerät nicht gescheitert ist
@@ -128,6 +128,8 @@ function initialForce() {
   return MODEL_LIST.find((m) => m.id === id).force;
 }
 
+// Normales Schließen/Neuladen ist kein Absturz
+window.addEventListener('pagehide', () => lsSet('bgr.loading', null));
 let crashChecked = false;
 function startEngine() {
   if (engineState === 'loading' || engineState === 'ready') return;
@@ -135,7 +137,7 @@ function startEngine() {
   Object.assign(engine, { loaded: 0, total: 0, cached: false, stage: '', err: null });
   updateStatus();
   try {
-    worker = new Worker(new URL('./worker.js?v=31', import.meta.url), { type: 'module' });
+    worker = new Worker(new URL('./worker.js?v=32', import.meta.url), { type: 'module' });
   } catch (e) {
     failEngine({ code: 'worker', message: String(e) });
     return;
@@ -147,9 +149,15 @@ function startEngine() {
     crashChecked = true;
     const dead = lsGet('bgr.loading', null);
     if (dead) {
-      markModel(dead, 'fail');
-      if (lsGet('bgr.choice', null) === dead) lsSet('bgr.choice', null);
       lsSet('bgr.loading', null);
+      // Erst beim zweiten Absturz hintereinander als gescheitert merken (ein Neuladen mitten im Laden zählt nicht)
+      const crashes = lsGet('bgr.crashes', {});
+      crashes[dead] = (crashes[dead] || 0) + 1;
+      lsSet('bgr.crashes', crashes);
+      if (crashes[dead] >= 2) {
+        markModel(dead, 'fail');
+        if (lsGet('bgr.choice', null) === dead) lsSet('bgr.choice', null);
+      }
     }
   }
   if (!engine.forcedSet) { engine.forced = initialForce(); engine.forcedSet = true; }
@@ -172,6 +180,7 @@ function onWorkerMessage(ev) {
   } else if (m.type === 'ready') {
     engineState = 'ready';
     lsSet('bgr.loading', null);
+    lsSet('bgr.crashes', {});
     if (m.precision !== 'rmbg' && engine.forced !== 'isnet' && engine.forced !== 'small') markModel('rmbg', 'fail');
     markModel(m.precision, 'ok');
     engine.backend = m.backend; engine.precision = m.precision; engine.size = m.size; engine.std = m.std; engine.mean = m.mean; engine.stage = 'ready';
