@@ -115,9 +115,7 @@ function markModel(id, st) {
   if (st) m[id] = st; else delete m[id];
   lsSet('bgr.models', m);
 }
-// iPhone/iPad (auch iPadOS mit Mac-Kennung): wenig Arbeitsspeicher pro Tab, deshalb immer vorsichtig
-const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent) || (/Macintosh/i.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
-const weakDevice = () => isIOS || (!navigator.gpu && (/Mobi|Android/i.test(navigator.userAgent) || (navigator.deviceMemory && navigator.deviceMemory < 4)));
+const weakDevice = () => !navigator.gpu && (/Mobi|Android|iPhone|iPad/i.test(navigator.userAgent) || (navigator.deviceMemory && navigator.deviceMemory < 4));
 // Empfohlen: das beste Modell, das auf diesem Gerät nicht gescheitert ist
 function recommendedId() {
   const st = modelState();
@@ -137,7 +135,7 @@ function startEngine() {
   Object.assign(engine, { loaded: 0, total: 0, cached: false, stage: '', err: null });
   updateStatus();
   try {
-    worker = new Worker(new URL('./worker.js?v=25', import.meta.url), { type: 'module' });
+    worker = new Worker(new URL('./worker.js?v=26', import.meta.url), { type: 'module' });
   } catch (e) {
     failEngine({ code: 'worker', message: String(e) });
     return;
