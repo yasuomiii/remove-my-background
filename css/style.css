@@ -441,3 +441,8 @@ button.status[aria-expanded="true"] .chev { transform: rotate(180deg); }
 
 /* Hintergrund-Glühen steht still, sobald ein Ergebnis zu sehen ist (spart viel Rechenleistung) */
 body:has(#app[data-view="result"]) .aurora i { animation: none; will-change: auto; }
+
+/* Beim Hineinzoomen wachsen nur die Bildpunkte mit, Regler und Beschriftungen behalten ihre Größe */
+.stage.zoomed .knob { scale: calc(1 / var(--z, 1)); }
+.stage.zoomed .handle-line::before { width: calc(2px / var(--z, 1)); margin-left: calc(-1px / var(--z, 1)); }
+.stage.zoomed .tag, .stage.zoomed .hint { opacity: 0; }
