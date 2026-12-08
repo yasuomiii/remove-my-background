@@ -115,7 +115,9 @@ function markModel(id, st) {
   if (st) m[id] = st; else delete m[id];
   lsSet('bgr.models', m);
 }
-const weakDevice = () => !navigator.gpu && (/Mobi|Android|iPhone|iPad/i.test(navigator.userAgent) || (navigator.deviceMemory && navigator.deviceMemory < 4));
+// iPhone/iPad (auch iPadOS mit Mac-Kennung): wenig Arbeitsspeicher pro Tab, deshalb immer vorsichtig
+const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent) || (/Macintosh/i.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+const weakDevice = () => isIOS || (!navigator.gpu && (/Mobi|Android/i.test(navigator.userAgent) || (navigator.deviceMemory && navigator.deviceMemory < 4)));
 // Empfohlen: das beste Modell, das auf diesem Gerät nicht gescheitert ist
 function recommendedId() {
   const st = modelState();
@@ -128,21 +130,33 @@ function initialForce() {
   return MODEL_LIST.find((m) => m.id === id).force;
 }
 
+let crashChecked = false;
 function startEngine() {
   if (engineState === 'loading' || engineState === 'ready') return;
   engineState = 'loading';
   Object.assign(engine, { loaded: 0, total: 0, cached: false, stage: '', err: null });
   updateStatus();
   try {
-    worker = new Worker(new URL('./worker.js?v=24', import.meta.url), { type: 'module' });
+    worker = new Worker(new URL('./worker.js?v=25', import.meta.url), { type: 'module' });
   } catch (e) {
     failEngine({ code: 'worker', message: String(e) });
     return;
   }
   worker.onmessage = onWorkerMessage;
   worker.onerror = (ev) => failEngine({ code: 'worker', message: (ev && ev.message) || 'Worker error' });
+  if (!crashChecked) {
+    // Absturz-Schutz: Blieb die Markierung vom letzten Start stehen, wurde der Tab beim Laden vom Browser beendet (zu wenig Speicher).
+    crashChecked = true;
+    const dead = lsGet('bgr.loading', null);
+    if (dead) {
+      markModel(dead, 'fail');
+      if (lsGet('bgr.choice', null) === dead) lsSet('bgr.choice', null);
+      lsSet('bgr.loading', null);
+    }
+  }
   if (!engine.forcedSet) { engine.forced = initialForce(); engine.forcedSet = true; }
   const force = engine.forced || new URLSearchParams(location.search).get('force') || undefined;
+  engine.loadingId = force === 'isnet' ? 'fp32' : force === 'small' ? 'small' : 'rmbg';
   worker.postMessage({ type: 'init', force });
 }
 
@@ -154,10 +168,12 @@ function onWorkerMessage(ev) {
       engine.loaded = m.loaded; engine.total = m.total; engine.cached = !!m.cached;
     } else if (m.stage === 'init') {
       engine.stage = 'init';
+      lsSet('bgr.loading', engine.loadingId); // ab jetzt ist der Speicher knapp: Markierung für den Absturz-Schutz
     }
     updateStatus();
   } else if (m.type === 'ready') {
     engineState = 'ready';
+    lsSet('bgr.loading', null);
     if (m.precision !== 'rmbg' && engine.forced !== 'isnet' && engine.forced !== 'small') markModel('rmbg', 'fail');
     markModel(m.precision, 'ok');
     engine.backend = m.backend; engine.precision = m.precision; engine.size = m.size; engine.std = m.std; engine.mean = m.mean; engine.stage = 'ready';
@@ -167,7 +183,7 @@ function onWorkerMessage(ev) {
   } else if (m.type === 'notice') {
     if (m.code === 'nocache' && !engine.nocacheNoticed) {
       engine.nocacheNoticed = true;
-      toast('Note: The model could not be saved and will be downloaded again on your next visit.', 6500);
+      toast('Note: The model works, but your browser would not save it. It will be loaded again on your next visit.', 6500);
     }
   } else if (m.type === 'result') {
     const p = pendingRuns.get(m.id);
@@ -203,6 +219,7 @@ function onWorkerMessage(ev) {
 function failEngine(err) {
   engineState = 'failed';
   engine.err = err;
+  lsSet('bgr.loading', null);
   console.error('AI engine failed:', err);
   try { if (worker) worker.terminate(); } catch (_) { /* egal */ }
   worker = null;
