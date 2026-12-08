@@ -135,7 +135,7 @@ function startEngine() {
   Object.assign(engine, { loaded: 0, total: 0, cached: false, stage: '', err: null });
   updateStatus();
   try {
-    worker = new Worker(new URL('./worker.js?v=30', import.meta.url), { type: 'module' });
+    worker = new Worker(new URL('./worker.js?v=31', import.meta.url), { type: 'module' });
   } catch (e) {
     failEngine({ code: 'worker', message: String(e) });
     return;
@@ -1184,7 +1184,7 @@ function gestureState() {
   const [a, b] = Array.from(ptrs.values());
   return { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2 };
 }
-stage.addEventListener('contextmenu', (e) => { if (editing) e.preventDefault(); });
+stage.addEventListener('contextmenu', (e) => { if (editing || zoom > 1.001) e.preventDefault(); });
 stage.addEventListener('pointerdown', (e) => {
   if (!current || current.status !== 'done') return;
   if (editing) {
@@ -1208,7 +1208,8 @@ stage.addEventListener('pointerdown', (e) => {
     moveCursor(e); stage.classList.add('hover'); startStroke(e);
     return;
   }
-  if (e.button !== undefined && e.button > 0) return;
+  const rightOrMiddle = e.button === 1 || e.button === 2;
+  if (e.button !== undefined && e.button > 0 && !(rightOrMiddle && zoom > 1.001)) return;
   ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
   if (e.pointerType === 'touch' && ptrs.size >= 2) { dragging = false; panning = null; gesture = gestureState(); return; }
   if (zoom > 1.001) {
